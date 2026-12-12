@@ -1,0 +1,320 @@
+package com.sambhavjain.qrdrop
+
+import android.Manifest
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.text.format.Formatter
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+
+private val Back = Color(0xFFFFEEDE)
+private val Card = Color(0xFFFFF8F1)
+private val Ink = Color(0xFF4A2A22)
+private val Mute = Color(0xFF8A6A5E)
+private val Coral = Color(0xFFF2674A)
+private val Teal = Color(0xFF22B59A)
+private val Peach = Color(0xFFFFDACE)
+private val Mint = Color(0xFFCDF3E9)
+private val Sun = Color(0xFFFFE3A3)
+
+private val TIMERS = listOf("Never" to 0L, "10 min" to 600L, "1 hour" to 3600L, "1 day" to 86400L, "7 days" to 604800L)
+
+class MainActivity : ComponentActivity() {
+    private var ttl by mutableLongStateOf(0L)
+    private var confirm by mutableStateOf<Laptop?>(null)
+    private var clipWanted = false
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        enableEdgeToEdge()
+        Drop.load(this)
+        Drop.loadAuto(this)
+        if (state == null) take(intent)
+        setContent {
+            MaterialTheme(colorScheme = lightColorScheme(primary = Coral, secondary = Teal, background = Back, surface = Card, onSurface = Ink, onBackground = Ink, surfaceContainerHigh = Card)) {
+                Surface(color = Back, contentColor = Ink) { Screen() }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        take(intent)
+    }
+
+    // Android lets an app read the clipboard only while its window has focus.
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) return
+        window.decorView.post {
+            readClip()?.let { (text, _) -> if (text != null) Drop.remember(this, text) }
+            if (clipWanted) {
+                clipWanted = false
+                autoSend()
+            }
+        }
+    }
+
+    /** The current clipboard as (text) or (file uri). Passwords marked sensitive are ignored. */
+    private fun readClip(): Pair<String?, Uri?>? {
+        val cm = getSystemService(ClipboardManager::class.java)
+        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return null
+        if (Build.VERSION.SDK_INT >= 33 && clip.description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true) return null
+        if (clip.itemCount == 0) return null
+        val item = clip.getItemAt(0)
+        item.uri?.takeIf { it.scheme == "content" }?.let { return null to it }
+        val text = item.text?.toString()
+        return if (text.isNullOrBlank()) null else text to null
+    }
+
+    private fun autoSend() {
+        val waiting = Drop.pending.map { it.copy(ttl = ttl) }
+        Drop.pending.clear()
+        val items = waiting.toMutableList()
+        if (Drop.autoClipState.value) readClip()?.let { (text, uri) ->
+            val key = (text ?: uri.toString()).hashCode()
+            if (key != Drop.lastAuto(this)) {
+                val out = if (text != null) Out(text.take(60), text = text) else Drop.fileOut(this, uri!!, ttl)
+                if (out != null && items.none { it.text == out.text && it.uri == out.uri }) {
+                    items.add(0, out)
+                    Drop.setLastAuto(this, key)
+                }
+            }
+        }
+        Drop.send(this, items)
+    }
+
+    private fun take(intent: Intent) {
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        when (intent.action) {
+            // a link from outside the app is not trusted until the person says yes
+            Intent.ACTION_VIEW -> confirm = Laptop.parse(intent.dataString ?: "")
+            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
+                val uris: List<Uri> = if (intent.action == Intent.ACTION_SEND)
+                    listOfNotNull(intent.getParcelableExtra(Intent.EXTRA_STREAM))
+                else intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+                val files = uris.mapNotNull { Drop.fileOut(this, it) }
+                Drop.pending.addAll(files)
+                if (files.isEmpty()) intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.let { addText(linkIn(it)) }
+            }
+            Intent.ACTION_PROCESS_TEXT -> intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.let { addText(it) }
+        }
+    }
+
+    /** Apps often share "title + link": send just the link so the laptop can open it. */
+    private fun linkIn(text: String): String {
+        val links = Regex("https?://\\S+").findAll(text).toList()
+        return if (links.size == 1 && text.trim().endsWith(links[0].value)) links[0].value else text
+    }
+
+    private fun addText(text: String) {
+        if (text.isBlank()) return
+        Drop.remember(this, text)
+        Drop.pending.add(Out(text.take(80), text = text))
+    }
+
+    private fun connected(l: Laptop) {
+        Drop.connect(this, l)
+        Drop.status = "Connecting…"
+        Thread {
+            val result = runCatching { Net.reach(l) }
+            runOnUiThread {
+                if (result.isSuccess) {
+                    Drop.status = "✔ Connected to ${l.name}"
+                    clipWanted = true
+                    if (hasWindowFocus()) { clipWanted = false; autoSend() }
+                } else {
+                    Drop.status = "Could not reach the laptop. Use the same Wi-Fi or hotspot, and allow QR Drop in Windows Firewall."
+                }
+            }
+        }.start()
+    }
+
+    private fun scan() {
+        val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).enableAutoZoom().build()
+        GmsBarcodeScanning.getClient(this, options).startScan()
+            .addOnSuccessListener { code ->
+                val l = Laptop.parse(code.rawValue ?: "")
+                if (l == null) Drop.status = "This is not a QR Drop code" else connected(l)
+            }
+            .addOnFailureListener { Drop.status = "Scanner did not open (it downloads once from the internet): ${it.message}" }
+    }
+
+    @Composable
+    private fun Clay(color: Color = Card, onClick: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
+        val shape = RoundedCornerShape(24.dp)
+        Column(
+            Modifier.fillMaxWidth().shadow(6.dp, shape, ambientColor = Color(0xFFB25C42), spotColor = Color(0xFFB25C42))
+                .background(color, shape).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(16.dp),
+            content = content,
+        )
+    }
+
+    @Composable
+    private fun Pill(text: String, color: Color, ink: Color = Ink, modifier: Modifier = Modifier, onClick: () -> Unit) {
+        Button(onClick, modifier, shape = RoundedCornerShape(50), colors = ButtonDefaults.buttonColors(color, ink), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
+            Text(text, fontWeight = FontWeight.Bold)
+        }
+    }
+
+    @OptIn(ExperimentalLayoutApi::class)
+    @Composable
+    private fun Screen() {
+        val context = LocalContext.current
+        val askNotes = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+        LaunchedEffect(Unit) { if (Build.VERSION.SDK_INT >= 33) askNotes.launch(Manifest.permission.POST_NOTIFICATIONS) }
+        val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            Drop.pending.addAll(uris.mapNotNull { Drop.fileOut(context, it) })
+        }
+        val laptop = Drop.laptop
+
+        LazyColumn(
+            Modifier.fillMaxSize().safeDrawingPadding(), verticalArrangement = Arrangement.spacedBy(14.dp),
+            contentPadding = PaddingValues(18.dp),
+        ) {
+            item {
+                Text("QR Drop", fontSize = 34.sp, fontWeight = FontWeight.Black, color = Coral)
+                Text("Phone to laptop, no Bluetooth", color = Mute)
+            }
+            item {
+                Clay(Coral, onClick = { scan() }) {
+                    Text("▣  Scan QR", fontSize = 24.sp, fontWeight = FontWeight.Black, color = Color.White)
+                    Text(
+                        if (laptop == null) "Press Ctrl+Alt+Q on the laptop" else "Connected: ${laptop.name} · tap to scan again",
+                        color = Color.White,
+                    )
+                }
+            }
+            if (Drop.status.isNotEmpty()) item { Clay(Mint) { Text(Drop.status, fontWeight = FontWeight.Bold) } }
+            if (Drop.sending.isNotEmpty()) item {
+                Clay {
+                    Text("⬆ ${Drop.sending}", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(8.dp))
+                    if (Drop.fraction >= 0) LinearProgressIndicator({ Drop.fraction }, Modifier.fillMaxWidth())
+                    else LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+            }
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Pill("📄 Pick files", Teal, Color.White, Modifier.weight(1f)) { pick.launch(arrayOf("*/*")) }
+                    Pill("📋 Send copied", Sun, modifier = Modifier.weight(1f)) {
+                        val clip = readClip()
+                        val out = clip?.let { (text, uri) -> if (text != null) Out(text.take(80), text = text) else Drop.fileOut(context, uri!!, ttl) }
+                        when {
+                            out == null -> Drop.status = "Clipboard is empty"
+                            laptop == null -> { Drop.pending.add(out); scan() }
+                            else -> Drop.send(context, listOf(out))
+                        }
+                    }
+                }
+            }
+            item {
+                Clay {
+                    Text("⏳ Delete from laptop after", fontWeight = FontWeight.Bold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for ((name, secs) in TIMERS) Pill(name, if (ttl == secs) Coral else Peach, if (ttl == secs) Color.White else Ink) { ttl = secs }
+                    }
+                }
+            }
+            item {
+                Clay(if (Drop.copyPathState.value) Mint else Card) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("📍 Copy file location on laptop", fontWeight = FontWeight.Bold)
+                            Text("After sending, Ctrl+V pastes where the file was saved", color = Mute, fontSize = 13.sp)
+                        }
+                        Switch(Drop.copyPathState.value, { Drop.setCopyPath(context, it) })
+                    }
+                }
+            }
+            if (Drop.pending.isNotEmpty()) {
+                item {
+                    Clay(Sun) {
+                        Text("Ready to send (${Drop.pending.size})", fontWeight = FontWeight.Black, fontSize = 18.sp)
+                        Drop.pending.toList().forEach { out ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(out.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (out.size >= 0) Text(Formatter.formatShortFileSize(context, out.size), color = Mute, fontSize = 12.sp)
+                                }
+                                TextButton({ Drop.pending.remove(out) }) { Text("✕", color = Ink) }
+                            }
+                        }
+                        Pill("➤ Send to laptop", Coral, Color.White, Modifier.fillMaxWidth()) {
+                            if (Drop.laptop == null) scan() else {
+                                val items = Drop.pending.map { it.copy(ttl = ttl) }
+                                Drop.pending.clear()
+                                Drop.send(context, items)
+                            }
+                        }
+                    }
+                }
+            }
+            item {
+                Clay {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Send copied text on scan", fontWeight = FontWeight.Bold)
+                            Text("Then just press Ctrl+V on the laptop", color = Mute, fontSize = 13.sp)
+                        }
+                        Switch(Drop.autoClipState.value, { Drop.setAuto(context, it) })
+                    }
+                }
+            }
+            item {
+                Text("Copy history", fontWeight = FontWeight.Black, fontSize = 20.sp)
+                Text("Android does not share old clipboard items. This list has what was copied while QR Drop was open, or what you sent to it (select text → QR Drop).", color = Mute, fontSize = 12.sp)
+            }
+            itemsIndexed(Drop.history.toList()) { _, text ->
+                Clay {
+                    Text(text, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Pill("Send", Teal, Color.White) {
+                            val out = Out(text.take(80), text = text)
+                            if (laptop == null) { Drop.pending.add(out); scan() } else Drop.send(context, listOf(out))
+                        }
+                        Pill("Remove", Peach) { Drop.history.remove(text); Drop.saveHistory(context) }
+                    }
+                }
+            }
+        }
+
+        confirm?.let { l ->
+            AlertDialog(
+                onDismissRequest = { confirm = null },
+                title = { Text("Connect to this laptop?") },
+                text = { Text("${l.name}\n${l.hosts.joinToString()}\n\nSay yes only if you scanned this QR yourself.") },
+                confirmButton = { TextButton({ confirm = null; connected(l) }) { Text("Connect") } },
+                dismissButton = { TextButton({ confirm = null }) { Text("Cancel") } },
+            )
+        }
+    }
+}

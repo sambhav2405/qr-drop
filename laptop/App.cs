@@ -1,0 +1,324 @@
+// Window, tray, Ctrl+Alt+Q.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using Microsoft.Win32;
+using QRCoder;
+using Forms = System.Windows.Forms;
+
+namespace QRDrop;
+
+public static class Program
+{
+    [STAThread]
+    public static void Main(string[] args)
+    {
+        if (args.Length == 1 && args[0] == "--firewall") { Environment.ExitCode = Setup.Firewall(); return; }
+        if (Setup.IsSetup) { Setup.Install(args); return; }
+        using var show = new EventWaitHandle(false, EventResetMode.AutoReset, "QRDrop-show");
+        using var one = new Mutex(true, "QRDrop-one", out bool first);
+        if (!first) { show.Set(); return; }
+
+        // the exe lives in <root>\app
+        var root = Directory.GetParent(AppContext.BaseDirectory.TrimEnd('\\')).FullName;
+        var core = new Core(root);
+        var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        try { core.Start(); }
+        catch (System.Net.Sockets.SocketException e) { MessageBox.Show("Port " + Core.Port + " is busy: " + e.Message, "QR Drop"); return; }
+        var window = new MainWindow(core, !args.Contains("--no-autostart"));
+        new Thread(() => { while (true) { show.WaitOne(); app.Dispatcher.BeginInvoke(window.ShowQr); } }) { IsBackground = true }.Start();
+        if (!args.Contains("--hidden")) window.ShowQr();
+        app.Run();
+    }
+}
+
+public class MainWindow : Window
+{
+    static SolidColorBrush B(uint rgb) => new(Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
+    static readonly Brush Back = B(0xFFEEDE), Card = B(0xFFF8F1), Ink = B(0x4A2A22), Mute = B(0x8A6A5E),
+        Coral = B(0xF2674A), Teal = B(0x22B59A), Mint = B(0xCDF3E9), Peach = B(0xFFDACE), Sun = B(0xFFE3A3);
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    readonly Core core;
+    readonly Image qr = new() { Width = 280, Height = 280 };
+    readonly TextBlock status, progress;
+    readonly StackPanel list = new();
+    readonly List<(TextBlock, Item)> timers = new();
+    readonly Forms.NotifyIcon tray;
+    int shownVersion = -1;
+    string qrData;
+
+    public MainWindow(Core core, bool mayAutoStart)
+    {
+        this.core = core;
+        Title = "QR Drop";
+        Width = 940; Height = 660; MinWidth = 860; MinHeight = 600;
+        Background = Back;
+        FontFamily = new FontFamily("Segoe UI");
+        Foreground = Ink;
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        var iconUri = new Uri("pack://application:,,,/app.ico");
+        Icon = BitmapFrame.Create(iconUri);
+
+        var grid = new Grid { Margin = new Thickness(18) };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(360) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+
+        var left = new StackPanel();
+        left.Children.Add(Text("QR Drop", 30, Coral, FontWeights.Black, center: true));
+        left.Children.Add(Text("Scan with the QR Drop app on your phone", 13, Mute, center: true));
+        left.Children.Add(new Border { Background = Brushes.White, CornerRadius = new CornerRadius(24), Padding = new Thickness(10), Margin = new Thickness(0, 14, 0, 10), HorizontalAlignment = HorizontalAlignment.Center, Child = qr });
+        status = Text("", 13, Teal, FontWeights.Bold, center: true);
+        left.Children.Add(status);
+        left.Children.Add(Text("Open from anywhere:  Ctrl + Alt + Q", 13, Ink, FontWeights.SemiBold, center: true));
+        var auto = new CheckBox { Content = "Start with Windows", Foreground = Ink, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 10, 0, 8) };
+        using (var key = Registry.CurrentUser.OpenSubKey(RunKey)) auto.IsChecked = key?.GetValue("QRDrop") != null;
+        var firstRun = Path.Combine(core.Data, "first-run-done");
+        auto.Click += (_, _) => SetAutoStart(auto.IsChecked == true);
+        if (mayAutoStart && !File.Exists(firstRun)) { SetAutoStart(true); auto.IsChecked = true; File.WriteAllText(firstRun, ""); }
+        left.Children.Add(auto);
+        left.Children.Add(Pill("New code (disconnect old phone)", Peach, Ink, () => { core.Session.Reset(); qrData = null; DrawQr(); status.Text = "New code ready"; }));
+        var leftCard = Raised(left, Card, 30, 20);
+        leftCard.Margin = new Thickness(0, 0, 16, 0);
+        grid.Children.Add(leftCard);
+
+        var right = new DockPanel();
+        var head = new DockPanel();
+        var open = Pill("Open Received folder", Coral, Brushes.White, () => Process.Start("explorer.exe", $"\"{core.Received}\""));
+        DockPanel.SetDock(open, Dock.Right);
+        head.Children.Add(open);
+        head.Children.Add(Text("Received", 24, Ink, FontWeights.Black));
+        DockPanel.SetDock(head, Dock.Top);
+        right.Children.Add(head);
+        progress = Text("", 13, Coral, FontWeights.Bold);
+        DockPanel.SetDock(progress, Dock.Top);
+        right.Children.Add(progress);
+        right.Children.Add(new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        Grid.SetColumn(right, 1);
+        grid.Children.Add(right);
+        Content = grid;
+
+        tray = new Forms.NotifyIcon
+        {
+            Icon = new System.Drawing.Icon(Application.GetResourceStream(iconUri).Stream),
+            Text = "QR Drop (Ctrl+Alt+Q)", Visible = true, ContextMenuStrip = new Forms.ContextMenuStrip()
+        };
+        tray.ContextMenuStrip.Items.Add("Show QR", null, (_, _) => ShowQr());
+        tray.ContextMenuStrip.Items.Add("Received folder", null, (_, _) => Process.Start("explorer.exe", $"\"{core.Received}\""));
+        tray.ContextMenuStrip.Items.Add("Quit", null, (_, _) => { tray.Visible = false; Application.Current.Shutdown(); });
+        tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) ShowQr(); };
+
+        Closing += (_, e) => { e.Cancel = true; Hide(); };
+        KeyDown += (_, e) => { if (e.Key == Key.Escape) Hide(); };
+        var handle = new WindowInteropHelper(this).EnsureHandle();
+        HwndSource.FromHwnd(handle).AddHook(Hook);
+        if (!RegisterHotKey(handle, 1, 0x0001 | 0x0002 | 0x4000, 'Q')) status.Text = "Ctrl+Alt+Q is used by another app";
+
+        core.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
+        core.Connected += () => Dispatcher.BeginInvoke(() => status.Text = "✔ Phone connected");
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
+        timer.Tick += (_, _) => Tick();
+        timer.Start();
+    }
+
+    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+
+    IntPtr Hook(IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled)
+    {
+        if (msg == 0x0312) { ShowQr(); handled = true; }
+        return IntPtr.Zero;
+    }
+
+    static void SetAutoStart(bool on)
+    {
+        using var key = Registry.CurrentUser.CreateSubKey(RunKey);
+        if (on) key.SetValue("QRDrop", $"\"{Environment.ProcessPath}\" --hidden");
+        else key.DeleteValue("QRDrop", false);
+    }
+
+    public void ShowQr()
+    {
+        qrData = null;
+        DrawQr();
+        Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Topmost = true; Topmost = false;
+        Activate();
+        SetForegroundWindow(new WindowInteropHelper(this).Handle);
+    }
+
+    void DrawQr()
+    {
+        var data = core.QrText();
+        if (data.Contains("h=&")) status.Text = "Connect to Wi-Fi or a hotspot first";
+        if (data == qrData) return;
+        qrData = data;
+        using var code = new QRCodeGenerator().CreateQrCode(data, QRCodeGenerator.ECCLevel.M);
+        var png = new PngByteQRCode(code).GetGraphic(8, new byte[] { 0x4A, 0x2A, 0x22 }, new byte[] { 255, 255, 255 });
+        var image = new BitmapImage();
+        image.BeginInit();
+        image.CacheOption = BitmapCacheOption.OnLoad;
+        image.StreamSource = new MemoryStream(png);
+        image.EndInit();
+        qr.Source = image;
+    }
+
+    void Arrived(Item item)
+    {
+        if (item.Kind != "file")
+            status.Text = Copy(() => Clipboard.SetDataObject(item.Text, true))
+                ? (item.Kind == "link" ? "✔ Link copied. Press Ctrl+V" : "✔ Text copied. Press Ctrl+V")
+                : "Could not copy. Use the Copy button below";
+        else if (item.Location != null && Copy(() => Clipboard.SetDataObject(item.Location, true)))
+            status.Text = "✔ File location copied. Press Ctrl+V";
+        else status.Text = "✔ File received";
+        tray.ShowBalloonTip(3000, "QR Drop", item.Kind == "file" ? item.Name + (item.Location != null ? " received, location copied" : " received") : "Copied from phone. Press Ctrl+V", Forms.ToolTipIcon.None);
+    }
+
+    static bool Copy(Action set)
+    {
+        for (int i = 0; i < 6; i++)
+        {
+            try { set(); return true; }
+            catch (COMException) { Thread.Sleep(80); } // another program holds the clipboard
+        }
+        return false;
+    }
+
+    void Tick()
+    {
+        progress.Text = string.Join("\n", core.Active.Values.Select(p =>
+            $"⬇ {(p.Name.Length > 45 ? p.Name[..45] + "…" : p.Name)}   {Size(p.Done)}" + (p.Total > 0 ? " / " + Size(p.Total) : "")));
+        if (!IsVisible) return;
+        if (shownVersion != core.Ledger.Version) DrawList();
+        foreach (var (block, item) in timers) block.Text = Detail(item);
+    }
+
+    static string Size(double n)
+    {
+        foreach (var unit in new[] { "B", "KB", "MB" }) { if (n < 1024) return $"{n:0} {unit}"; n /= 1024; }
+        return $"{n:0.0} GB";
+    }
+
+    static string Remaining(TimeSpan t)
+    {
+        if (t < TimeSpan.Zero) t = TimeSpan.Zero;
+        if (t.TotalDays >= 1) return $"{t.Days}d {t.Hours}h";
+        if (t.TotalHours >= 1) return $"{t.Hours}h {t.Minutes}m";
+        return $"{t.Minutes}:{t.Seconds:00}";
+    }
+
+    static string Detail(Item item)
+    {
+        var s = item.At.ToLocalTime().ToString("dd MMM, HH:mm");
+        if (item.Kind == "file") s += "  ·  " + Size(item.Size);
+        return s + item.State switch
+        {
+            "deleted" => "  ·  timer ended: deleted",
+            "gone" => "  ·  not found in folder",
+            "kept" => "  ·  file was changed, so not deleted",
+            _ => item.Expires == null ? "" : $"  ·  ⏳ deletes in {Remaining(item.Expires.Value - DateTime.UtcNow)}"
+        };
+    }
+
+    void DrawList()
+    {
+        shownVersion = core.Ledger.Version;
+        list.Children.Clear();
+        timers.Clear();
+        var items = core.Ledger.Snapshot().Take(60).ToList();
+        if (items.Count == 0)
+            list.Children.Add(Raised(Text("Nothing yet.\nScan from your phone and send.", 15, Mute, center: true), Card, 26, 40));
+        foreach (var item in items)
+        {
+            var body = new StackPanel();
+            var title = item.Name ?? item.Text.Replace('\n', ' ').Replace('\r', ' ');
+            var (badge, tint) = item.Kind switch { "link" => ("LINK", Mint), "text" => ("TEXT", Sun), _ => ("FILE", Peach) };
+            var top = new DockPanel();
+            var chip = new Border { Background = tint, CornerRadius = new CornerRadius(9), Padding = new Thickness(8, 2, 8, 2), Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center, Child = Text(badge, 10, Ink, FontWeights.Black) };
+            top.Children.Add(chip);
+            var name = Text(title.Length > 200 ? title[..200] : title, 14, Ink, FontWeights.Bold);
+            name.TextWrapping = TextWrapping.NoWrap;
+            name.TextTrimming = TextTrimming.CharacterEllipsis;
+            top.Children.Add(name);
+            body.Children.Add(top);
+            var detail = Text(Detail(item), 12, Mute);
+            body.Children.Add(detail);
+            bool ticking = item.Expires != null && item.State == "ok";
+            if (ticking) timers.Add((detail, item));
+
+            var row = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+            var path = item.Kind == "file" ? core.Ledger.PathOf(item) : null;
+            if (item.Kind == "link") row.Children.Add(Pill("Open in browser", Teal, Brushes.White, () => OpenLink(item.Text)));
+            if (item.Kind != "file") row.Children.Add(Pill("Copy", Peach, Ink, () => Copy(() => Clipboard.SetDataObject(item.Text, true))));
+            else if (item.State is "ok" or "kept" && File.Exists(path))
+            {
+                // selects the file in Explorer; never opens it
+                row.Children.Add(Pill("Show in folder", Teal, Brushes.White, () => Process.Start("explorer.exe", $"/select,\"{path}\"")));
+                row.Children.Add(Pill("Copy file", Peach, Ink, () => Copy(() => Clipboard.SetFileDropList(new System.Collections.Specialized.StringCollection { path }))));
+            }
+            if (ticking) row.Children.Add(Pill("Remove timer", Sun, Ink, () => core.Ledger.CancelTimer(item.Id)));
+            row.Children.Add(Pill("Remove from list", Card, Mute, () => core.Ledger.Forget(item.Id)));
+            body.Children.Add(row);
+
+            var card = Raised(body, Card, 22, 14);
+            if (item.Kind == "file" && File.Exists(path)) // drag the card into any folder or app
+                card.MouseMove += (_, e) =>
+                {
+                    if (e.LeftButton == MouseButtonState.Pressed && File.Exists(path))
+                        DragDrop.DoDragDrop(card, new DataObject(DataFormats.FileDrop, new[] { path }), DragDropEffects.Copy);
+                };
+            list.Children.Add(card);
+        }
+    }
+
+    static void OpenLink(string url)
+    {
+        if (Uri.TryCreate(url, UriKind.Absolute, out var u) && (u.Scheme == "http" || u.Scheme == "https"))
+            Process.Start(new ProcessStartInfo(u.AbsoluteUri) { UseShellExecute = true });
+    }
+
+    static TextBlock Text(string text, double size, Brush color, FontWeight? weight = null, bool center = false) => new()
+    {
+        Text = text, FontSize = size, Foreground = color, FontWeight = weight ?? FontWeights.Normal,
+        TextWrapping = TextWrapping.Wrap, TextAlignment = center ? TextAlignment.Center : TextAlignment.Left, Margin = new Thickness(0, 2, 0, 2)
+    };
+
+    // The puffy clay card used in the other apps.
+    static Border Raised(UIElement child, Brush color, double radius, double padding) => new()
+    {
+        Background = color, CornerRadius = new CornerRadius(radius), Padding = new Thickness(padding), Margin = new Thickness(6), Child = child,
+        Effect = new DropShadowEffect { Color = Color.FromRgb(0xB2, 0x5C, 0x42), Opacity = 0.22, BlurRadius = 16, ShadowDepth = 4, Direction = 270 }
+    };
+
+    static Button Pill(string text, Brush back, Brush ink, Action click)
+    {
+        var border = new FrameworkElementFactory(typeof(Border), "b");
+        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(15));
+        border.SetValue(Border.BackgroundProperty, back);
+        border.SetValue(Border.PaddingProperty, new Thickness(14, 6, 14, 7));
+        var content = new FrameworkElementFactory(typeof(ContentPresenter));
+        content.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        border.AppendChild(content);
+        var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
+        var hover = new Trigger { Property = IsMouseOverProperty, Value = true };
+        hover.Setters.Add(new Setter(OpacityProperty, 0.82, "b"));
+        template.Triggers.Add(hover);
+        var button = new Button { Content = text, Foreground = ink, Template = template, FontWeight = FontWeights.Bold, FontSize = 12, Margin = new Thickness(0, 2, 8, 2), Cursor = Cursors.Hand };
+        button.Click += (_, _) => click();
+        return button;
+    }
+}

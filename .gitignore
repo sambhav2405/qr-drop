@@ -1,0 +1,14 @@
+data/
+Received/
+dist/
+bin/
+obj/
+build/
+.gradle/
+.kotlin/
+local.properties
+*.log
+*.apk
+*.exe
+*.pfx
+*.jks
