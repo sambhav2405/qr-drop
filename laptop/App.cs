@@ -55,6 +55,9 @@ public class MainWindow : Window
     readonly Image qr = new() { Width = 280, Height = 280 };
     readonly TextBlock status, progress;
     readonly StackPanel list = new();
+    readonly StackPanel outList = new();
+    TextBlock phoneState;
+    int shownOut = -1;
     readonly List<(TextBlock, Item)> timers = new();
     readonly Forms.NotifyIcon tray;
     int shownVersion = -1;
@@ -89,12 +92,40 @@ public class MainWindow : Window
         auto.Click += (_, _) => SetAutoStart(auto.IsChecked == true);
         if (mayAutoStart && !File.Exists(firstRun)) { SetAutoStart(true); auto.IsChecked = true; File.WriteAllText(firstRun, ""); }
         left.Children.Add(auto);
-        left.Children.Add(Pill("New code (disconnect old phone)", Peach, Ink, () => { core.Session.Reset(); qrData = null; DrawQr(); status.Text = "New code ready"; }));
+        left.Children.Add(Pill("New code (disconnect old phone)", Peach, Ink, () => { core.Session.Reset(); core.Outbox.Clear(); qrData = null; DrawQr(); status.Text = "New code ready"; }));
         var leftCard = Raised(left, Card, 30, 20);
         leftCard.Margin = new Thickness(0, 0, 16, 0);
         grid.Children.Add(leftCard);
 
         var right = new DockPanel();
+        var send = new StackPanel();
+        var sendHead = new DockPanel();
+        phoneState = Text("", 12, Mute);
+        DockPanel.SetDock(phoneState, Dock.Right);
+        sendHead.Children.Add(phoneState);
+        sendHead.Children.Add(Text("Send to phone", 18, Ink, FontWeights.Black));
+        send.Children.Add(sendHead);
+        var sendRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
+        sendRow.Children.Add(Pill("Send copied", Teal, Brushes.White, SendCopied));
+        sendRow.Children.Add(Pill("Choose files", Peach, Ink, () =>
+        {
+            var dialog = new OpenFileDialog { Multiselect = true };
+            if (dialog.ShowDialog(this) == true) foreach (var f in dialog.FileNames) core.Outbox.AddFile(f);
+        }));
+        send.Children.Add(sendRow);
+        send.Children.Add(Text("Or drop files on this window. Keep QR Drop open on the phone.", 11, Mute));
+        send.Children.Add(new ScrollViewer { Content = outList, MaxHeight = 110, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        var sendCard = Raised(send, Card, 22, 14);
+        DockPanel.SetDock(sendCard, Dock.Top);
+        right.Children.Add(sendCard);
+        AllowDrop = true;
+        Drop += (_, e) =>
+        {
+            if (e.Data.GetData(DataFormats.FileDrop) is not string[] files) return;
+            foreach (var f in files) // not the received cards being dragged out
+                if (Path.GetDirectoryName(f) != core.Received) core.Outbox.AddFile(f);
+        };
+
         var head = new DockPanel();
         var open = Pill("Open Received folder", Coral, Brushes.White, () => Process.Start("explorer.exe", $"\"{core.Received}\""));
         DockPanel.SetDock(open, Dock.Right);
@@ -176,6 +207,39 @@ public class MainWindow : Window
         qr.Source = image;
     }
 
+    void SendCopied()
+    {
+        try
+        {
+            if (Clipboard.ContainsFileDropList())
+                foreach (var f in Clipboard.GetFileDropList()) core.Outbox.AddFile(f);
+            else if (Clipboard.ContainsText()) core.Outbox.AddText(Clipboard.GetText());
+            else status.Text = "Nothing copied on this laptop";
+        }
+        catch (COMException) { status.Text = "Clipboard is busy. Try again"; }
+    }
+
+    void DrawOut()
+    {
+        shownOut = core.Outbox.Version;
+        outList.Children.Clear();
+        foreach (var item in core.Outbox.Snapshot().Take(20))
+        {
+            var row = new DockPanel();
+            var remove = Pill("✕", Card, Mute, () => core.Outbox.Remove(item.Id));
+            DockPanel.SetDock(remove, Dock.Right);
+            row.Children.Add(remove);
+            var state = Text(item.Delivered ? "✔ sent  " : "waiting  ", 12, item.Delivered ? Teal : Coral, FontWeights.Bold);
+            DockPanel.SetDock(state, Dock.Right);
+            row.Children.Add(state);
+            var label = Text(item.Name ?? item.Text.Replace('\n', ' ').Replace('\r', ' '), 13, Ink);
+            label.TextWrapping = TextWrapping.NoWrap;
+            label.TextTrimming = TextTrimming.CharacterEllipsis;
+            row.Children.Add(label);
+            outList.Children.Add(row);
+        }
+    }
+
     void Arrived(Item item)
     {
         if (item.Kind != "file")
@@ -203,6 +267,9 @@ public class MainWindow : Window
         progress.Text = string.Join("\n", core.Active.Values.Select(p =>
             $"⬇ {(p.Name.Length > 45 ? p.Name[..45] + "…" : p.Name)}   {Size(p.Done)}" + (p.Total > 0 ? " / " + Size(p.Total) : "")));
         if (!IsVisible) return;
+        phoneState.Text = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(6) ? "● Phone is online" : "Phone app is closed";
+        core.Outbox.Snapshot(); // drops old entries
+        if (shownOut != core.Outbox.Version) DrawOut();
         if (shownVersion != core.Ledger.Version) DrawList();
         foreach (var (block, item) in timers) block.Text = Detail(item);
     }

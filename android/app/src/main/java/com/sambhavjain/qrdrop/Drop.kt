@@ -47,6 +47,9 @@ data class Out(val label: String, val text: String? = null, val uri: Uri? = null
 
 class SessionOver : Exception()
 
+/** Something that came from the laptop. */
+data class In(val name: String, val text: String? = null, val uri: Uri? = null)
+
 object Net {
     private fun open(l: Laptop, host: String, path: String): HttpsURLConnection {
         // trust exactly the certificate whose hash was in the QR code, nothing else
@@ -85,6 +88,60 @@ object Net {
             }
         }
         throw last
+    }
+
+    fun inbox(l: Laptop, host: String, after: Long): JSONArray {
+        val c = open(l, host, "/inbox?after=$after")
+        try {
+            val code = c.responseCode
+            if (code == 401) throw SessionOver()
+            if (code != 200) throw java.io.IOException("laptop refused ($code)")
+            return JSONArray(c.inputStream.bufferedReader().readText())
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    /** Saves into Download/QRDrop. Returns null when the laptop no longer has the file. */
+    fun download(context: Context, l: Laptop, host: String, id: Long, name: String, size: Long, progress: (Long) -> Unit): Uri? {
+        val c = open(l, host, "/file?id=$id")
+        try {
+            val code = c.responseCode
+            if (code == 401) throw SessionOver()
+            if (code == 404) return null
+            if (code != 200) throw java.io.IOException("laptop refused ($code)")
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name.substringAfterLast('/').substringAfterLast('\\'))
+                put(android.provider.MediaStore.Downloads.RELATIVE_PATH, "Download/QRDrop")
+                put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)!!
+            var complete = false
+            try {
+                var done = 0L
+                resolver.openOutputStream(uri)!!.use { sink ->
+                    c.inputStream.use { src ->
+                        val buf = ByteArray(1 shl 17)
+                        while (true) {
+                            val n = src.read(buf)
+                            if (n < 0) break
+                            sink.write(buf, 0, n)
+                            done += n
+                            progress(done)
+                        }
+                    }
+                }
+                if (done != size && c.contentLengthLong != done) throw java.io.IOException("file was cut")
+                resolver.update(uri, android.content.ContentValues().apply { put(android.provider.MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+                complete = true
+                return uri
+            } finally {
+                if (!complete) resolver.delete(uri, null, null) // only the half file we just made
+            }
+        } finally {
+            c.disconnect()
+        }
     }
 
     fun send(context: Context, l: Laptop, host: String, out: Out, progress: (Long) -> Unit) {
@@ -133,6 +190,9 @@ object Drop {
     var fraction by mutableStateOf(-1f)
     val pending = mutableStateListOf<Out>()
     val history = mutableStateListOf<String>()
+    val received = mutableStateListOf<In>()
+    fun lastIn(c: Context) = prefs(c).getLong("lastIn", 0)
+    fun setLastIn(c: Context, v: Long) = prefs(c).edit().putLong("lastIn", v).apply()
     val queue = ConcurrentLinkedQueue<Out>()
     private var loaded = false
 

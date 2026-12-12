@@ -64,6 +64,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        Inbox.start(this)
+    }
+
+    override fun onStop() {
+        Inbox.stop()
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         take(intent)
@@ -202,7 +212,7 @@ class MainActivity : ComponentActivity() {
         ) {
             item {
                 Text("QR Drop", fontSize = 34.sp, fontWeight = FontWeight.Black, color = Coral)
-                Text("Phone to laptop, no Bluetooth", color = Mute)
+                Text("Phone and laptop, both ways, no Bluetooth", color = Mute)
             }
             item {
                 Clay(Coral, onClick = { scan() }) {
@@ -220,6 +230,24 @@ class MainActivity : ComponentActivity() {
                     Spacer(Modifier.height(8.dp))
                     if (Drop.fraction >= 0) LinearProgressIndicator({ Drop.fraction }, Modifier.fillMaxWidth())
                     else LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+            }
+            if (Drop.received.isNotEmpty()) item {
+                Clay(Peach) {
+                    Text("💻 From laptop", fontWeight = FontWeight.Black, fontSize = 18.sp)
+                    Drop.received.take(8).forEach { got ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(got.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (got.text != null) TextButton({
+                                getSystemService(ClipboardManager::class.java).setPrimaryClip(android.content.ClipData.newPlainText("QR Drop", got.text))
+                            }) { Text("Copy", color = Ink, fontWeight = FontWeight.Bold) }
+                            else TextButton({
+                                val view = Intent(Intent.ACTION_VIEW).setDataAndType(got.uri, contentResolver.getType(got.uri!!))
+                                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                runCatching { startActivity(view) }.onFailure { Drop.status = "No app can open this file" }
+                            }) { Text("Open", color = Ink, fontWeight = FontWeight.Bold) }
+                        }
+                    }
                 }
             }
             item {

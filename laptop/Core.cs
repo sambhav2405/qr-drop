@@ -187,6 +187,8 @@ public class Core
     public readonly string Root, Received, Data, Partial;
     public readonly Ledger Ledger;
     public readonly Session Session = new();
+    public readonly Outbox Outbox = new();
+    public DateTime PhoneSeen;   // last time a phone asked for its things
     public readonly ConcurrentDictionary<string, Progress> Active = new();
     public event Action<Item> Arrived;
     public event Action Connected;
@@ -346,7 +348,9 @@ public class Core
                 long.TryParse(query.GetValueOrDefault("ttl"), out var ttl);
                 ttl = Math.Clamp(ttl, 0, 366L * 24 * 3600);
 
-                if (request[0] == "GET" && parts[0] == "/hello") { Connected?.Invoke(); Reply(tls, 200, "{\"ok\":true}"); }
+                if (request[0] == "GET" && parts[0] == "/inbox") Inbox(tls, query.GetValueOrDefault("after"));
+                else if (request[0] == "GET" && parts[0] == "/file") SendFile(tls, query.GetValueOrDefault("id"));
+                else if (request[0] == "GET" && parts[0] == "/hello") { Connected?.Invoke(); Reply(tls, 200, "{\"ok\":true}"); }
                 else if (request[0] == "POST" && parts[0] == "/text") Text(input, tls, head, ttl);
                 else if (request[0] == "POST" && parts[0] == "/upload") Upload(input, tls, head, query.GetValueOrDefault("name"), ttl, query.GetValueOrDefault("loc"));
                 else Reply(tls, 404, "{\"error\":\"path\"}");
@@ -354,6 +358,29 @@ public class Core
         }
         catch (Exception e) when (e is IOException or SocketException or System.Security.Authentication.AuthenticationException
             or FormatException or OverflowException or UnauthorizedAccessException) { }
+    }
+
+    void Inbox(Stream output, string after)
+    {
+        long.TryParse(after, out var id);
+        PhoneSeen = DateTime.UtcNow;
+        var waiting = Outbox.After(id);
+        Reply(output, 200, JsonSerializer.Serialize(waiting.Select(i => new { id = i.Id, kind = i.Kind, name = i.Name, size = i.Size, text = i.Text })));
+        foreach (var item in waiting.Where(i => i.Kind == "text" && !i.Delivered)) Outbox.Delivered(item);
+    }
+
+    // Only files the person picked on this laptop can be asked for, by number; the phone never names a path.
+    void SendFile(Stream output, string rawId)
+    {
+        long.TryParse(rawId, out var id);
+        var item = Outbox.File(id);
+        if (item == null || !File.Exists(item.FilePath)) { Reply(output, 404, "{\"error\":\"gone\"}"); return; }
+        using var file = new FileStream(item.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        long length = file.Length;
+        output.Write(Encoding.ASCII.GetBytes($"HTTP/1.1 200 X\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"));
+        CopyExact(file, output, length, new byte[1 << 17], _ => { Session.Touch(); PhoneSeen = DateTime.UtcNow; });
+        output.Flush();
+        Outbox.Delivered(item);
     }
 
     void Text(Stream input, Stream output, Dictionary<string, string> head, long ttl)

@@ -1,6 +1,6 @@
 # QR Drop
 
-Send files and copied text from an Android phone to a Windows laptop by scanning a QR code. It works over your own Wi-Fi or hotspot.
+Send files and copied text between an Android phone and a Windows laptop by scanning a QR code. It works over your own Wi-Fi or hotspot.
 
 ## Features
 - Scan the laptop's QR once, then send files or text
