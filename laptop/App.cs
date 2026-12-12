@@ -40,6 +40,7 @@ public static class Program
         var window = new MainWindow(core, !args.Contains("--no-autostart"));
         new Thread(() => { while (true) { show.WaitOne(); app.Dispatcher.BeginInvoke(window.ShowQr); } }) { IsBackground = true }.Start();
         if (!args.Contains("--hidden")) window.ShowQr();
+        app.Startup += (_, _) => Updater.Watch();
         app.Run();
     }
 }

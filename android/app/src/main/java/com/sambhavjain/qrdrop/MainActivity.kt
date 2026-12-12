@@ -53,6 +53,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        Updater.check(this, "qr-drop", "QRDrop.apk")
         enableEdgeToEdge()
         Drop.load(this)
         Drop.loadAuto(this)
