@@ -697,7 +697,7 @@ class MainActivity : ComponentActivity() {
                         item {
                             ToggleCard(
                                 "Background receive (Notification)",
-                                "Save laptop files into Download/QRDrop & notify even when closed",
+                                "Save files when closed · battery-smart (pauses off Wi-Fi, slows down when laptop sleeps)",
                                 Drop.bgReceiveState.value, Mint, {
                                     Drop.setBgReceive(context, it)
                                     SyncService.sync(context)
@@ -779,7 +779,7 @@ class MainActivity : ComponentActivity() {
                             Clay(Card) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
-                                        Text("QR Drop v1.7", fontWeight = FontWeight.Bold)
+                                        Text("QR Drop v1.8", fontWeight = FontWeight.Bold)
                                         Text("Check GitHub releases for app updates", fontSize = 12.sp, color = Mute)
                                     }
                                     Pill("Check update", Peach, Ink) { Updater.check(this@MainActivity, "qr-drop", "QRDrop.apk", byHand = true) }

@@ -8,6 +8,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.database.ContentObserver
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.*
 import android.provider.MediaStore
@@ -38,17 +42,10 @@ class SyncService : Service() {
     private var workerThread: HandlerThread? = null
     private var worker: Handler? = null
     private var observer: ContentObserver? = null
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
     private val seenIds = LinkedHashSet<Long>()
 
     private val scanTask = Runnable { scanNewPhotos() }
-    private val periodicTask = object : Runnable {
-        override fun run() {
-            if (Drop.photoSyncState.value && Drop.laptop != null) {
-                scanNewPhotos()
-                worker?.postDelayed(this, 6000L)
-            }
-        }
-    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -58,6 +55,16 @@ class SyncService : Service() {
         Drop.loadAuto(this)
         workerThread = HandlerThread("qrdrop-sync").apply { start() }
         worker = Handler(workerThread!!.looper)
+        val cm = getSystemService(ConnectivityManager::class.java)
+        if (cm != null) {
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = Inbox.wake()
+                override fun onLost(network: Network) = Inbox.wake()
+            }
+            netCallback = cb
+            val req = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+            runCatching { cm.registerNetworkCallback(req, cb) }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -91,6 +98,8 @@ class SyncService : Service() {
     override fun onDestroy() {
         Inbox.setBackground(this, false)
         stopObserver()
+        netCallback?.let { runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(it) } }
+        netCallback = null
         worker?.removeCallbacksAndMessages(null)
         workerThread?.quitSafely()
         super.onDestroy()
@@ -136,15 +145,12 @@ class SyncService : Service() {
                 contentResolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, observer!!)
             }
         }
-        w.removeCallbacks(periodicTask)
-        w.postDelayed(periodicTask, 4000L)
     }
 
     private fun stopObserver() {
         observer?.let { runCatching { contentResolver.unregisterContentObserver(it) } }
         observer = null
         worker?.removeCallbacks(scanTask)
-        worker?.removeCallbacks(periodicTask)
     }
 
     private fun scanNewPhotos() {

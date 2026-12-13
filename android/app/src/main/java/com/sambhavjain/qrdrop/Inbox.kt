@@ -8,15 +8,21 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.util.concurrent.atomic.AtomicInteger
 
-/** Asks the laptop for new things while the app is on screen or Background Receive is turned on. */
+/** Asks the laptop for new things while the app is on screen, or battery-smart when Background Receive is enabled. */
 object Inbox {
     private val main = Handler(Looper.getMainLooper())
     private val noteSeq = AtomicInteger(100)
+    private val gate = Object()
     @Volatile private var visible = false
     @Volatile private var bgActive = false
     private var thread: Thread? = null
@@ -25,17 +31,24 @@ object Inbox {
     fun start(context: Context) {
         visible = true
         ensureThread(context)
+        wake()
     }
 
     @Synchronized
     fun stop() {
         visible = false
+        wake()
     }
 
     @Synchronized
     fun setBackground(context: Context, on: Boolean) {
         bgActive = on
         if (on) ensureThread(context)
+        wake()
+    }
+
+    fun wake() {
+        synchronized(gate) { gate.notifyAll() }
     }
 
     private fun ensureThread(context: Context) {
@@ -44,40 +57,85 @@ object Inbox {
         thread = Thread { loop(app) }.also { it.start() }
     }
 
+    private fun hasLocalNetwork(context: Context): Boolean {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        if (cm != null) {
+            for (n in cm.allNetworks) {
+                val cap = cm.getNetworkCapabilities(n) ?: continue
+                if (cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || cap.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                    return true
+                }
+            }
+        }
+        // Fallback: covers phone acting as a Mobile Hotspot AP
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces()?.asSequence()?.any { nic ->
+                !nic.isLoopback && nic.isUp && nic.inetAddresses.asSequence().any { a ->
+                    a is Inet4Address && !a.isLoopbackAddress && a.isSiteLocalAddress
+                }
+            } == true
+        }.getOrDefault(true)
+    }
+
     private fun loop(context: Context) {
         var host: String? = null
         var key: Laptop? = null
+        var misses = 0
         while (visible || bgActive) {
             val l = Drop.laptop
-            try {
-                if (l != null) {
-                    if (l != key) { host = null; key = l }
+            val inFg = visible
+            val onLan = inFg || hasLocalNetwork(context)
+            if (l != null && onLan) {
+                try {
+                    if (l != key) { host = null; key = l; misses = 0 }
                     val h = host ?: Net.reach(l).also { host = it }
                     collect(context, l, h)
+                    misses = 0
+                } catch (e: SessionOver) {
+                    val trusted = if (Drop.autoReconnectState.value) Drop.isTrusted(l.fingerprint) else null
+                    var reconnected = false
+                    if (trusted != null) {
+                        val res = runCatching { Net.reconnect(trusted, Drop.deviceId(context)) }
+                        val refreshed = res.getOrNull()
+                        if (refreshed != null) {
+                            reconnected = true
+                            host = refreshed.hosts.firstOrNull()
+                            key = refreshed
+                            misses = 0
+                            main.post { Drop.connect(context, refreshed) }
+                        } else if (res.exceptionOrNull() is TrustRevoked) {
+                            main.post { Drop.removeTrusted(context, trusted.fingerprint) }
+                        }
+                    }
+                    if (!reconnected) {
+                        host = null
+                        misses++
+                        main.post { if (Drop.laptop == l) Drop.connect(context, null) }
+                    }
+                } catch (e: Exception) {
+                    host = null // laptop asleep or out of range
+                    misses++
                 }
-            } catch (e: SessionOver) {
-                val trusted = if (l != null && Drop.autoReconnectState.value) Drop.isTrusted(l.fingerprint) else null
-                var reconnected = false
-                if (trusted != null) {
-                    val res = runCatching { Net.reconnect(trusted, Drop.deviceId(context)) }
-                    val refreshed = res.getOrNull()
-                    if (refreshed != null) {
-                        reconnected = true
-                        host = refreshed.hosts.firstOrNull()
-                        key = refreshed
-                        main.post { Drop.connect(context, refreshed) }
-                    } else if (res.exceptionOrNull() is TrustRevoked) {
-                        main.post { Drop.removeTrusted(context, trusted.fingerprint) }
+            } else {
+                host = null
+                if (!onLan) misses = (misses + 1).coerceAtMost(5)
+            }
+
+            val delayMs = when {
+                inFg -> if (host == null) 4000L else 1500L
+                !onLan || l == null -> 120_000L // asleep until Wi-Fi or connect wakes us
+                else -> {
+                    val powerSave = context.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
+                    val maxBackoff = if (powerSave) 120_000L else 60_000L
+                    when {
+                        host != null -> if (powerSave) 12_000L else 6_000L
+                        else -> minOf(maxBackoff, 5_000L * (1L shl (misses - 1).coerceIn(0, 4)))
                     }
                 }
-                if (!reconnected) {
-                    host = null
-                    main.post { if (Drop.laptop == l) Drop.connect(context, null) }
-                }
-            } catch (e: Exception) {
-                host = null // laptop asleep or out of range: try again quietly
             }
-            Thread.sleep(if (host == null) 4000 else 1500)
+            synchronized(gate) {
+                if (visible || bgActive) runCatching { gate.wait(delayMs) }
+            }
         }
     }
 
