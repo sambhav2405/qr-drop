@@ -86,6 +86,12 @@ public class MainWindow : Window
         left.Children.Add(new Border { Background = Brushes.White, CornerRadius = new CornerRadius(24), Padding = new Thickness(10), Margin = new Thickness(0, 14, 0, 10), HorizontalAlignment = HorizontalAlignment.Center, Child = qr });
         status = Text("", 13, Teal, FontWeights.Bold, center: true);
         left.Children.Add(status);
+        var share = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Center };
+        share.Children.Add(Pill("Copy QR picture", Teal, Brushes.White, () =>
+        { if (qr.Source is BitmapSource picture && Copy(() => Clipboard.SetImage(picture))) status.Text = "✔ QR picture copied"; }));
+        share.Children.Add(Pill("Save QR picture", Sun, Ink, SaveQr));
+        left.Children.Add(share);
+        left.Children.Add(Text("No camera? Send the picture to your own phone and use “Scan from a photo”. Share it only with your own phone.", 11, Mute, center: true));
         left.Children.Add(Text("Open from anywhere:  Ctrl + Alt + Q", 13, Ink, FontWeights.SemiBold, center: true));
         var auto = new CheckBox { Content = "Start with Windows", Foreground = Ink, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 10, 0, 8) };
         using (var key = Registry.CurrentUser.OpenSubKey(RunKey)) auto.IsChecked = key?.GetValue("QRDrop") != null;
@@ -94,7 +100,11 @@ public class MainWindow : Window
         if (mayAutoStart && !File.Exists(firstRun)) { SetAutoStart(true); auto.IsChecked = true; File.WriteAllText(firstRun, ""); }
         left.Children.Add(auto);
         left.Children.Add(Pill("New code (disconnect old phone)", Peach, Ink, () => { core.Session.Reset(); core.Outbox.Clear(); qrData = null; DrawQr(); status.Text = "New code ready"; }));
-        var leftCard = Raised(left, Card, 30, 20);
+        var version = typeof(MainWindow).Assembly.GetName().Version;
+        var check = Pill($"Check for update  (v{version.Major}.{version.Minor})", Card, Mute, () => Updater.Check(true));
+        check.HorizontalAlignment = HorizontalAlignment.Center;
+        left.Children.Add(check);
+        var leftCard = Raised(new ScrollViewer { Content = left, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, Card, 30, 14);
         leftCard.Margin = new Thickness(0, 0, 16, 0);
         grid.Children.Add(leftCard);
 
@@ -149,6 +159,7 @@ public class MainWindow : Window
         };
         tray.ContextMenuStrip.Items.Add("Show QR", null, (_, _) => ShowQr());
         tray.ContextMenuStrip.Items.Add("Received folder", null, (_, _) => Process.Start("explorer.exe", $"\"{core.Received}\""));
+        tray.ContextMenuStrip.Items.Add("Check for update", null, (_, _) => Updater.Check(true));
         tray.ContextMenuStrip.Items.Add("Quit", null, (_, _) => { tray.Visible = false; Application.Current.Shutdown(); });
         tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) ShowQr(); };
 
@@ -206,6 +217,17 @@ public class MainWindow : Window
         image.StreamSource = new MemoryStream(png);
         image.EndInit();
         qr.Source = image;
+    }
+
+    void SaveQr()
+    {
+        if (qr.Source is not BitmapSource picture) return;
+        var dialog = new SaveFileDialog { FileName = "QR Drop code.png", Filter = "PNG picture|*.png" };
+        if (dialog.ShowDialog(this) != true) return;
+        var png = new PngBitmapEncoder();
+        png.Frames.Add(BitmapFrame.Create(picture));
+        try { using var file = File.Create(dialog.FileName); png.Save(file); status.Text = "✔ QR picture saved"; }
+        catch (IOException) { status.Text = "Could not save there"; }
     }
 
     void SendCopied()
@@ -359,20 +381,20 @@ public class MainWindow : Window
             Process.Start(new ProcessStartInfo(u.AbsoluteUri) { UseShellExecute = true });
     }
 
-    static TextBlock Text(string text, double size, Brush color, FontWeight? weight = null, bool center = false) => new()
+    internal static TextBlock Text(string text, double size, Brush color, FontWeight? weight = null, bool center = false) => new()
     {
         Text = text, FontSize = size, Foreground = color, FontWeight = weight ?? FontWeights.Normal,
         TextWrapping = TextWrapping.Wrap, TextAlignment = center ? TextAlignment.Center : TextAlignment.Left, Margin = new Thickness(0, 2, 0, 2)
     };
 
     // The puffy clay card used in the other apps.
-    static Border Raised(UIElement child, Brush color, double radius, double padding) => new()
+    internal static Border Raised(UIElement child, Brush color, double radius, double padding) => new()
     {
         Background = color, CornerRadius = new CornerRadius(radius), Padding = new Thickness(padding), Margin = new Thickness(6), Child = child,
         Effect = new DropShadowEffect { Color = Color.FromRgb(0xB2, 0x5C, 0x42), Opacity = 0.22, BlurRadius = 16, ShadowDepth = 4, Direction = 270 }
     };
 
-    static Button Pill(string text, Brush back, Brush ink, Action click)
+    internal static Button Pill(string text, Brush back, Brush ink, Action click)
     {
         var border = new FrameworkElementFactory(typeof(Border), "b");
         border.SetValue(Border.CornerRadiusProperty, new CornerRadius(15));

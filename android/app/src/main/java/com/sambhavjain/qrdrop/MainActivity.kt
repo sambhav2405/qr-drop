@@ -223,6 +223,16 @@ class MainActivity : ComponentActivity() {
                         color = Color.White,
                     )
                 }
+                val photo = androidx.activity.compose.rememberLauncherForActivityResult(
+                    androidx.activity.result.contract.ActivityResultContracts.GetContent()
+                ) { uri ->
+                    if (uri != null) {
+                        val found = readQrPicture(this@MainActivity, uri)?.let { Laptop.parse(it) }
+                        if (found != null) confirm = found else Drop.status = "No QR Drop code found in that picture"
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Clay(Mint, onClick = { photo.launch("image/*") }) { Text("Scan from a photo", fontWeight = FontWeight.Black) }
             }
             if (Drop.status.isNotEmpty()) item { Clay(Mint) { Text(Drop.status, fontWeight = FontWeight.Bold) } }
             if (Drop.sending.isNotEmpty()) item {
