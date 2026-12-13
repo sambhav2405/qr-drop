@@ -62,6 +62,7 @@ private val TIMERS = listOf("Never" to 0L, "10 min" to 600L, "1 hour" to 3600L, 
 class MainActivity : ComponentActivity() {
     private var ttl by mutableLongStateOf(0L)
     private var confirm by mutableStateOf<Laptop?>(null)
+    private var widgetAction by mutableStateOf<String?>(null)
     private var clipWanted = false
     @Volatile private var autoReconnecting = false
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -167,6 +168,14 @@ class MainActivity : ComponentActivity() {
 
     private fun take(intent: Intent) {
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        intent.getStringExtra("widgetAction")?.let { act ->
+            when (act) {
+                "scan" -> scan()
+                "clip" -> clipWanted = true
+                "reconnect" -> Drop.trusted.firstOrNull()?.let { reconnectTrusted(it, scanSubnet = false) }
+                "files" -> widgetAction = "files"
+            }
+        }
         when (intent.action) {
             // a link from outside the app is not trusted until the person says yes
             Intent.ACTION_VIEW -> confirm = Laptop.parse(intent.dataString ?: "")
@@ -363,6 +372,12 @@ class MainActivity : ComponentActivity() {
             if (added.isNotEmpty()) {
                 if (Drop.laptop != null) Drop.send(context, added)
                 else { Drop.pending.addAll(added); Drop.status = "Ready to send ${added.size} file(s) — connect to laptop" }
+            }
+        }
+        LaunchedEffect(widgetAction) {
+            if (widgetAction == "files") {
+                widgetAction = null
+                pick.launch(arrayOf("*/*"))
             }
         }
         val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
@@ -779,7 +794,7 @@ class MainActivity : ComponentActivity() {
                             Clay(Card) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
-                                        Text("QR Drop v1.8", fontWeight = FontWeight.Bold)
+                                        Text("QR Drop v1.9", fontWeight = FontWeight.Bold)
                                         Text("Check GitHub releases for app updates", fontSize = 12.sp, color = Mute)
                                     }
                                     Pill("Check update", Peach, Ink) { Updater.check(this@MainActivity, "qr-drop", "QRDrop.apk", byHand = true) }

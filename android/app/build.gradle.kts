@@ -10,8 +10,8 @@ android {
         applicationId = "com.sambhavjain.qrdrop"
         minSdk = 29
         targetSdk = 36
-        versionCode = 9
-        versionName = "1.8"
+        versionCode = 10
+        versionName = "1.9"
     }
     buildTypes {
         release {

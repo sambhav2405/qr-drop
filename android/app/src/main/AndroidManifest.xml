@@ -36,5 +36,9 @@
         </activity>
         <service android:name=".SendService" android:exported="false" android:foregroundServiceType="dataSync" />
         <service android:name=".SyncService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <receiver android:name=".DropWidget" android:exported="true" android:label="QR Drop">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/drop_widget_info" />
+        </receiver>
     </application>
 </manifest>

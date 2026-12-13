@@ -403,6 +403,7 @@ object Drop {
             }
         }
         SyncService.sync(c)
+        runCatching { DropWidget.updateAll(c) }
     }
 
     fun isTrusted(fingerprint: String): TrustedLaptop? = trusted.firstOrNull { it.fingerprint == fingerprint }
@@ -421,6 +422,7 @@ object Drop {
         val arr = JSONArray()
         trusted.forEach { arr.put(it.toJson()) }
         prefs(c).edit().putString("trusted", arr.toString()).apply()
+        runCatching { DropWidget.updateAll(c) }
     }
 
     fun remember(c: Context, text: String) {
@@ -449,13 +451,13 @@ object Drop {
         photoModeState.value = p.getString("photoMode", "both") ?: "both"
         autoReconnectState.value = p.getBoolean("autoReconnect", true)
     }
-    fun setAuto(c: Context, v: Boolean) { autoClipState.value = v; prefs(c).edit().putBoolean("auto", v).apply() }
+    fun setAuto(c: Context, v: Boolean) { autoClipState.value = v; prefs(c).edit().putBoolean("auto", v).apply(); runCatching { DropWidget.updateAll(c) } }
     fun lastAuto(c: Context) = prefs(c).getInt("lastAuto", 0)
     fun setLastAuto(c: Context, v: Int) = prefs(c).edit().putInt("lastAuto", v).apply()
 
     fun setCopyPath(c: Context, v: Boolean) { copyPathState.value = v; prefs(c).edit().putBoolean("copyPath", v).apply() }
-    fun setBgReceive(c: Context, v: Boolean) { bgReceiveState.value = v; prefs(c).edit().putBoolean("bgReceive", v).apply() }
-    fun setPhotoSync(c: Context, v: Boolean) { photoSyncState.value = v; prefs(c).edit().putBoolean("photoSync", v).apply() }
+    fun setBgReceive(c: Context, v: Boolean) { bgReceiveState.value = v; prefs(c).edit().putBoolean("bgReceive", v).apply(); runCatching { DropWidget.updateAll(c) } }
+    fun setPhotoSync(c: Context, v: Boolean) { photoSyncState.value = v; prefs(c).edit().putBoolean("photoSync", v).apply(); runCatching { DropWidget.updateAll(c) } }
     fun setPhotoMode(c: Context, v: String) { photoModeState.value = v; prefs(c).edit().putString("photoMode", v).apply() }
     fun setAutoReconnect(c: Context, v: Boolean) { autoReconnectState.value = v; prefs(c).edit().putBoolean("autoReconnect", v).apply() }
 
