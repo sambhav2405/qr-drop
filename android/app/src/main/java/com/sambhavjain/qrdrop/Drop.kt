@@ -31,10 +31,14 @@ import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 
-data class Laptop(val hosts: List<String>, val port: Int, val token: String, val fingerprint: String, val name: String) {
-    fun link() = Uri.Builder().scheme("qrdrop").authority("c").appendQueryParameter("h", hosts.joinToString(","))
-        .appendQueryParameter("p", port.toString()).appendQueryParameter("t", token)
-        .appendQueryParameter("f", fingerprint).appendQueryParameter("n", name).build().toString()
+data class Laptop(val hosts: List<String>, val port: Int, val token: String, val fingerprint: String, val name: String, val relay: String = "") {
+    fun link(): String {
+        val b = Uri.Builder().scheme("qrdrop").authority("c").appendQueryParameter("h", hosts.joinToString(","))
+            .appendQueryParameter("p", port.toString()).appendQueryParameter("t", token)
+            .appendQueryParameter("f", fingerprint).appendQueryParameter("n", name)
+        if (relay.isNotEmpty()) b.appendQueryParameter("r", relay)
+        return b.build().toString()
+    }
 
     companion object {
         private val private4 = Regex("^(10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.|127\\.)[0-9.]+$")
@@ -50,7 +54,7 @@ data class Laptop(val hosts: List<String>, val port: Int, val token: String, val
             val hosts = q["h"]!!.split(",").filter { private4.matches(it) }
             val fp = q["f"]!!.lowercase()
             require(hosts.isNotEmpty() && fp.length == 64)
-            Laptop(hosts, q["p"]!!.toInt(), q["t"]!!, fp, q["n"]?.ifBlank { null } ?: "Laptop")
+            Laptop(hosts, q["p"]!!.toInt(), q["t"]!!, fp, q["n"]?.ifBlank { null } ?: "Laptop", q["r"] ?: "")
         }.getOrNull()
     }
 }
@@ -67,9 +71,10 @@ data class TrustedLaptop(
     val fingerprint: String,
     val name: String,
     val pairKey: String,
-    val lastSeen: Long = System.currentTimeMillis()
+    val lastSeen: Long = System.currentTimeMillis(),
+    val relay: String = ""
 ) {
-    fun toLaptop(token: String, newHosts: List<String> = hosts) = Laptop(newHosts, port, token, fingerprint, name)
+    fun toLaptop(token: String, newHosts: List<String> = hosts) = Laptop(newHosts, port, token, fingerprint, name, relay)
     fun toJson() = JSONObject().apply {
         put("hosts", JSONArray(hosts))
         put("port", port)
@@ -77,6 +82,7 @@ data class TrustedLaptop(
         put("name", name)
         put("key", pairKey)
         put("lastSeen", lastSeen)
+        if (relay.isNotEmpty()) put("relay", relay)
     }
     companion object {
         fun fromJson(o: JSONObject): TrustedLaptop? = runCatching {
@@ -84,7 +90,7 @@ data class TrustedLaptop(
             val fp = o.getString("fp")
             val key = o.getString("key")
             require(h.isNotEmpty() && fp.length == 64 && key.isNotBlank())
-            TrustedLaptop(h, o.getInt("port"), fp, o.getString("name"), key, o.optLong("lastSeen", 0))
+            TrustedLaptop(h, o.getInt("port"), fp, o.getString("name"), key, o.optLong("lastSeen", 0), o.optString("relay", ""))
         }.getOrNull()
     }
 }
@@ -178,8 +184,22 @@ object Net {
         return (1..254).filter { it != selfLast }.map { "$prefix$it" }
     }
 
+    fun isUsbPlugged(context: Context?): Boolean {
+        if (context == null) return false
+        return runCatching {
+            val bm = context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+            val plugged = bm?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+            (plugged and android.os.BatteryManager.BATTERY_PLUGGED_USB) != 0
+        }.getOrDefault(false)
+    }
+
+    private fun hostOrder(base: List<String>, context: Context?): List<String> = buildList {
+        addAll(base)
+        if (isUsbPlugged(context) && "127.0.0.1" !in this) add("127.0.0.1")
+    }
+
     fun findPinnedHost(t: TrustedLaptop, context: Context? = null, allowSubnetScan: Boolean = false): String {
-        for (h in t.hosts) {
+        for (h in hostOrder(t.hosts, context)) {
             runCatching {
                 val c = openHost(t.fingerprint, h, t.port, "/challenge", null, connectMs = 1500, readMs = 3000)
                 val (code, _) = postJson(c, JSONObject().put("id", ""))
@@ -239,13 +259,13 @@ object Net {
             }
             for (h in t.hosts) if (h !in this) add(h)
         }
-        return Laptop(updatedHosts, t.port, token, t.fingerprint, name)
+        return Laptop(updatedHosts, t.port, token, t.fingerprint, name, o.optString("relay", t.relay))
     }
 
-    /** First address that answers. */
-    fun reach(l: Laptop): String {
+    /** First address that answers (Wi-Fi, Hotspot, Tailscale, or USB cable 127.0.0.1). */
+    fun reach(l: Laptop, context: Context? = null): String {
         var last: Exception = java.io.IOException("no address")
-        for (host in l.hosts) {
+        for (host in hostOrder(l.hosts, context)) {
             try {
                 val c = open(l, host, "/hello")
                 val code = c.responseCode
@@ -398,7 +418,10 @@ object Drop {
         if (l != null) {
             val idx = trusted.indexOfFirst { it.fingerprint == l.fingerprint }
             if (idx >= 0) {
-                trusted[idx] = trusted[idx].copy(hosts = l.hosts, name = l.name, lastSeen = System.currentTimeMillis())
+                trusted[idx] = trusted[idx].copy(
+                    hosts = l.hosts, name = l.name, lastSeen = System.currentTimeMillis(),
+                    relay = l.relay.ifEmpty { trusted[idx].relay }
+                )
                 saveTrustedList(c)
             }
         }
@@ -410,7 +433,7 @@ object Drop {
 
     fun saveTrusted(c: Context, l: Laptop, pairKey: String) {
         trusted.removeAll { it.fingerprint == l.fingerprint }
-        trusted.add(0, TrustedLaptop(l.hosts, l.port, l.fingerprint, l.name, pairKey, System.currentTimeMillis()))
+        trusted.add(0, TrustedLaptop(l.hosts, l.port, l.fingerprint, l.name, pairKey, System.currentTimeMillis(), l.relay))
         saveTrustedList(c)
     }
 
@@ -441,6 +464,7 @@ object Drop {
     val photoSyncState = mutableStateOf(false)
     val photoModeState = mutableStateOf("both") // both, screenshots, camera
     val autoReconnectState = mutableStateOf(true)
+    val cloudRelayState = mutableStateOf(false)
 
     fun loadAuto(c: Context) {
         val p = prefs(c)
@@ -450,6 +474,7 @@ object Drop {
         photoSyncState.value = p.getBoolean("photoSync", false)
         photoModeState.value = p.getString("photoMode", "both") ?: "both"
         autoReconnectState.value = p.getBoolean("autoReconnect", true)
+        cloudRelayState.value = p.getBoolean("cloudRelay", false)
     }
     fun setAuto(c: Context, v: Boolean) { autoClipState.value = v; prefs(c).edit().putBoolean("auto", v).apply(); runCatching { DropWidget.updateAll(c) } }
     fun lastAuto(c: Context) = prefs(c).getInt("lastAuto", 0)
@@ -460,6 +485,7 @@ object Drop {
     fun setPhotoSync(c: Context, v: Boolean) { photoSyncState.value = v; prefs(c).edit().putBoolean("photoSync", v).apply(); runCatching { DropWidget.updateAll(c) } }
     fun setPhotoMode(c: Context, v: String) { photoModeState.value = v; prefs(c).edit().putString("photoMode", v).apply() }
     fun setAutoReconnect(c: Context, v: Boolean) { autoReconnectState.value = v; prefs(c).edit().putBoolean("autoReconnect", v).apply() }
+    fun setCloudRelay(c: Context, v: Boolean) { cloudRelayState.value = v; prefs(c).edit().putBoolean("cloudRelay", v).apply(); runCatching { DropWidget.updateAll(c) }; Inbox.wake() }
 
     fun lastPhotoId(c: Context) = prefs(c).getLong("lastPhotoId", 0L)
     fun lastPhotoSec(c: Context) = prefs(c).getLong("lastPhotoSec", 0L)
@@ -579,6 +605,7 @@ class SendService : Service() {
 
     private fun work() {
         var sent = 0
+        var viaRelay = false
         var host: String? = null
         var error: String? = null
         var retriedTrust = false
@@ -586,7 +613,7 @@ class SendService : Service() {
             val out = Drop.queue.poll() ?: break
             var l = Drop.laptop ?: run { error = "Scan the QR first"; null } ?: break
             try {
-                if (host == null) host = Net.reach(l)
+                if (host == null) host = Net.reach(l, this)
                 main.post { Drop.sending = out.label; Drop.fraction = -1f }
                 var last = 0L
                 Net.send(this, l, host, out) { done ->
@@ -604,7 +631,7 @@ class SendService : Service() {
                 val trusted = if (!retriedTrust && Drop.autoReconnectState.value) Drop.isTrusted(l.fingerprint) else null
                 if (trusted != null) {
                     retriedTrust = true
-                    val renewed = runCatching { Net.reconnect(trusted, Drop.deviceId(this)) }
+                    val renewed = runCatching { Net.reconnect(trusted, Drop.deviceId(this), context = this) }
                     val refreshed = renewed.getOrNull()
                     if (refreshed != null) {
                         main.post { Drop.connect(this, refreshed) }
@@ -621,14 +648,27 @@ class SendService : Service() {
                 main.post { Drop.pending.add(out) }
                 break
             } catch (e: Exception) {
-                error = "Not sent: ${out.label}. Same Wi-Fi? (${e.message ?: e.javaClass.simpleName})"
+                if (Drop.cloudRelayState.value && l.relay.isNotEmpty()) {
+                    val relayTry = runCatching {
+                        main.post { Drop.sending = "🔐 ${out.label}"; Drop.fraction = -1f }
+                        Relay.send(this, l, out)
+                    }
+                    if (relayTry.isSuccess) {
+                        sent++
+                        viaRelay = true
+                        continue
+                    }
+                    error = relayTry.exceptionOrNull()?.message ?: "Relay send failed"
+                } else {
+                    error = "Not sent: ${out.label}. Same Wi-Fi, USB cable, or enable Encrypted Relay? (${e.message ?: e.javaClass.simpleName})"
+                }
                 main.post { Drop.pending.add(out) }
                 break
             }
         }
         // whatever is left goes back to the waiting list
         while (true) { val o = Drop.queue.poll() ?: break; main.post { Drop.pending.add(o) } }
-        val result = error ?: "✔ Sent $sent to laptop"
+        val result = error ?: if (viaRelay) "✔ Sent $sent via E2EE relay" else "✔ Sent $sent to laptop"
         main.post {
             Drop.sending = ""
             Drop.status = result

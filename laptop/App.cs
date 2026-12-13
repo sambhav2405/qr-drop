@@ -122,6 +122,10 @@ public class MainWindow : Window
 
     bool autoClipEnabled;
     readonly string autoClipPath;
+    bool cloudRelayEnabled;
+    readonly string cloudRelayPath;
+    readonly RelayBridge relay;
+    readonly DispatcherTimer timer;
     int lastPhoneClipHash;
     int lastAutoSentHash;
     DateTime suppressClipUntil = DateTime.MinValue;
@@ -140,6 +144,11 @@ public class MainWindow : Window
 
         autoClipPath = Path.Combine(core.Data, "auto-clip");
         autoClipEnabled = !File.Exists(autoClipPath) || File.ReadAllText(autoClipPath).Trim() != "0";
+        cloudRelayPath = Path.Combine(core.Data, "cloud-relay");
+        cloudRelayEnabled = File.Exists(cloudRelayPath) && File.ReadAllText(cloudRelayPath).Trim() == "1";
+        relay = new RelayBridge(core);
+        relay.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
+        relay.StatusChanged += msg => Dispatcher.BeginInvoke(() => status.Text = msg);
 
         var grid = new Grid { Margin = new Thickness(18) };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(360) });
@@ -187,12 +196,23 @@ public class MainWindow : Window
         };
         left.Children.Add(trustCheck);
 
+        left.Children.Add(Pill("🔌 Connect USB cable", Mint, Ink, CheckUsb));
+        var relayCheck = new CheckBox { Content = "Encrypted relay (different Wi-Fi, ≤12 MB)", IsChecked = cloudRelayEnabled, Foreground = Ink, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2, 0, 4) };
+        relayCheck.Click += (_, _) =>
+        {
+            cloudRelayEnabled = relayCheck.IsChecked == true;
+            try { File.WriteAllText(cloudRelayPath, cloudRelayEnabled ? "1" : "0"); } catch { }
+            relay.SetEnabled(cloudRelayEnabled, () => IsVisible);
+            status.Text = cloudRelayEnabled ? "✔ E2EE cloud relay on (AES-256-GCM)" : "Cloud relay off";
+        };
+        left.Children.Add(relayCheck);
+
         trustedBtn = Pill("Trusted devices (0)", Peach, Ink, ShowTrustedDevices);
         trustedBtn.HorizontalAlignment = HorizontalAlignment.Center;
         left.Children.Add(trustedBtn);
         UpdateTrustedCount();
 
-        left.Children.Add(Pill("New code (disconnect old phone)", Peach, Ink, () => { core.Session.Reset(); core.Outbox.Clear(); qrData = null; DrawQr(); status.Text = "New code ready"; }));
+        left.Children.Add(Pill("New code (disconnect old phone)", Peach, Ink, () => { core.Session.Reset(); core.RotateRelay(); core.Outbox.Clear(); qrData = null; DrawQr(); status.Text = "New code ready"; }));
         var version = typeof(MainWindow).Assembly.GetName().Version;
         var check = Pill($"Check for update  (v{version.Major}.{version.Minor})", Card, Mute, () => Updater.Check(true));
         check.HorizontalAlignment = HorizontalAlignment.Center;
@@ -216,7 +236,11 @@ public class MainWindow : Window
             var dialog = new OpenFileDialog { Multiselect = true };
             if (dialog.ShowDialog(this) != true) return;
             if (peer != null && sendToPeer) _ = SendToPeerPaths(dialog.FileNames);
-            else foreach (var f in dialog.FileNames) core.Outbox.AddFile(f);
+            else
+            {
+                foreach (var f in dialog.FileNames) core.Outbox.AddFile(f);
+                RelayOutIfOffline(dialog.FileNames);
+            }
         }));
         sendRow.Children.Add(Pill("Choose folder", Sun, Ink, ChooseFolder));
         send.Children.Add(sendRow);
@@ -277,11 +301,15 @@ public class MainWindow : Window
         tray.ContextMenuStrip.Items.Add("Show QR", null, (_, _) => ShowQr());
         tray.ContextMenuStrip.Items.Add("Received folder", null, (_, _) => Process.Start("explorer.exe", $"\"{core.Received}\""));
         tray.ContextMenuStrip.Items.Add("Check for update", null, (_, _) => Updater.Check(true));
-        tray.ContextMenuStrip.Items.Add("Quit", null, (_, _) => { tray.Visible = false; Application.Current.Shutdown(); });
+        tray.ContextMenuStrip.Items.Add("Quit", null, (_, _) => { tray.Visible = false; relay.Dispose(); Application.Current.Shutdown(); });
         tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) ShowQr(); };
 
         Closing += (_, e) => { e.Cancel = true; Hide(); };
         KeyDown += (_, e) => { if (e.Key == Key.Escape) Hide(); };
+        IsVisibleChanged += (_, _) =>
+        {
+            if (timer != null) timer.Interval = IsVisible ? TimeSpan.FromMilliseconds(400) : TimeSpan.FromSeconds(5);
+        };
         var handle = new WindowInteropHelper(this).EnsureHandle();
         HwndSource.FromHwnd(handle).AddHook(Hook);
         AddClipboardFormatListener(handle);
@@ -299,9 +327,11 @@ public class MainWindow : Window
                 $"Allow “{name}” to quickly reconnect on this Wi-Fi without scanning QR again?\n\nPress Yes only if this is your own device.",
                 "QR Drop — Trust device", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
         });
-        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
+        timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         timer.Tick += (_, _) => Tick();
         timer.Start();
+        relay.SetEnabled(cloudRelayEnabled, () => IsVisible);
+        CheckUsbQuiet();
     }
 
     [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
@@ -313,6 +343,7 @@ public class MainWindow : Window
     {
         if (msg == 0x0312) { ShowQr(); handled = true; }
         else if (msg == 0x031D) OnClipboardChanged();
+        else if (msg == 0x0219) CheckUsbQuiet();
         return IntPtr.Zero;
     }
 
@@ -363,7 +394,34 @@ public class MainWindow : Window
         var msg = folders > 0 ? $"Queued {files} files from {folders} folder(s)" : $"Queued {files} file(s)";
         status.Text = online ? $"✔ {msg} → sending" : $"✔ {msg} — open QR Drop on phone";
         tray.ShowBalloonTip(2500, "QR Drop", status.Text, Forms.ToolTipIcon.None);
-        if (showWindowIfOffline && !online) ShowQr();
+        if (!online) RelayOutIfOffline(paths);
+        if (showWindowIfOffline && !online && !cloudRelayEnabled) ShowQr();
+    }
+
+    async void CheckUsb()
+    {
+        bool ok = await UsbBridge.RefreshAsync();
+        qrData = null;
+        DrawQr();
+        status.Text = ok ? "✔ USB cable connected (127.0.0.1 tunnel ready)" : "No USB Android phone with USB debugging found";
+    }
+
+    async void CheckUsbQuiet()
+    {
+        bool was = UsbBridge.Connected;
+        bool now = await UsbBridge.RefreshAsync();
+        if (was != now && IsVisible) { qrData = null; DrawQr(); }
+    }
+
+    void RelayOutIfOffline(string[] paths)
+    {
+        if (!cloudRelayEnabled) return;
+        bool online = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(15);
+        if (online) return;
+        _ = System.Threading.Tasks.Task.Run(async () =>
+        {
+            foreach (var p in paths) if (File.Exists(p)) await relay.SendFileAsync(p);
+        });
     }
 
     void ChooseFolder()
@@ -384,6 +442,8 @@ public class MainWindow : Window
 
     public void ShowQr()
     {
+        timer.Interval = TimeSpan.FromMilliseconds(400);
+        CheckUsbQuiet();
         qrData = null;
         DrawQr();
         Show();
@@ -435,6 +495,8 @@ public class MainWindow : Window
                 if (peer != null && sendToPeer) { _ = SendToPeerText(text); return; }
                 lastAutoSentHash = text.GetHashCode();
                 core.Outbox.AddText(text);
+                if (cloudRelayEnabled && DateTime.UtcNow - core.PhoneSeen > TimeSpan.FromSeconds(15))
+                    _ = relay.SendTextAsync(text);
             }
             else status.Text = "Nothing copied on this laptop";
         }
@@ -632,13 +694,13 @@ public class MainWindow : Window
 
     void Tick()
     {
+        if (!IsVisible) return;
         progress.Text = string.Join("\n", core.Active.Values.Select(p =>
         {
             var arrow = p.Name.StartsWith("⬆") ? "" : "⬇ ";
             return $"{arrow}{(p.Name.Length > 45 ? p.Name[..45] + "…" : p.Name)}   {Size(p.Done)}" + (p.Total > 0 ? " / " + Size(p.Total) : "");
         }));
-        if (!IsVisible) return;
-        phoneState.Text = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(6) ? "● Phone is online" : "Phone app is closed";
+        phoneState.Text = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(6) ? "● Phone is online" : (UsbBridge.Connected ? "🔌 USB cable ready" : "Phone app is closed");
         core.Outbox.Snapshot(); // drops old entries
         if (shownOut != core.Outbox.Version) DrawOut();
         if (shownVersion != core.Ledger.Version) DrawList();

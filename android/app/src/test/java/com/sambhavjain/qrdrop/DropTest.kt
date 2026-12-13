@@ -7,16 +7,17 @@ import org.junit.Test
 class DropTest {
     @Test fun qrParseAndTrustedJson() {
         val fp = "a".repeat(64)
-        val ok = Laptop.parse("qrdrop://c?h=192.168.1.5,8.8.8.8&p=47821&t=tok123&f=$fp&n=MyPC")!!
-        assertEquals(listOf("192.168.1.5"), ok.hosts)
+        val ok = Laptop.parse("qrdrop://c?h=192.168.1.5,127.0.0.1,8.8.8.8&p=47821&t=tok123&f=$fp&n=MyPC&r=rel999")!!
+        assertEquals(listOf("192.168.1.5", "127.0.0.1"), ok.hosts)
         assertEquals(47821, ok.port)
         assertEquals("tok123", ok.token)
         assertEquals("MyPC", ok.name)
+        assertEquals("rel999", ok.relay)
 
         assertNull(Laptop.parse("qrdrop://c?h=8.8.8.8&p=47821&t=tok&f=$fp"))
         assertNull(Laptop.parse("qrdrop://c?h=192.168.1.5&p=47821&t=tok&f=short"))
 
-        val t = TrustedLaptop(listOf("192.168.1.5"), 47821, fp, "MyPC", "key123", 999L)
+        val t = TrustedLaptop(listOf("192.168.1.5"), 47821, fp, "MyPC", "key123", 999L, "rel999")
         val parsed = TrustedLaptop.fromJson(JSONObject(t.toJson().toString()))
         assertEquals(t, parsed)
     }
@@ -42,5 +43,28 @@ class DropTest {
         assertTrue(shouldSyncMedia("DCIM/Camera", "IMG_001.jpg", "both"))
         assertFalse(shouldSyncMedia("DCIM/Camera", "IMG_001.jpg", "screenshots"))
         assertTrue(shouldSyncMedia("DCIM/Camera", "IMG_001.jpg", "camera"))
+    }
+
+    @Test fun relayEncryptDecryptRoundTrip() {
+        val fp = "b".repeat(64)
+        val (up, down, key) = Relay.derive(fp, "secret-relay-key")
+        assertTrue(up.startsWith("qd1_"))
+        assertTrue(down.startsWith("qd1_"))
+        assertNotEquals(up, down)
+        assertEquals(32, key.size)
+
+        val payload = "hello encrypted relay".toByteArray(Charsets.UTF_8)
+        val frame = Relay.encryptFrame(key, "text", "clip.txt", payload, 60L)
+        val decoded = Relay.decryptFrame(key, frame)!!
+        assertEquals("text", decoded.kind)
+        assertEquals("clip.txt", decoded.name)
+        assertEquals(60L, decoded.ttl)
+        assertTrue(decoded.msgId.isNotEmpty())
+        assertArrayEquals(payload, decoded.payload)
+
+        // Tampering with ciphertext must fail GCM authentication
+        val bad = frame.copyOf()
+        bad[bad.size - 1] = (bad[bad.size - 1].toInt() xor 1).toByte()
+        assertNull(Relay.decryptFrame(key, bad))
     }
 }

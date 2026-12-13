@@ -58,6 +58,7 @@ object Inbox {
     }
 
     private fun hasLocalNetwork(context: Context): Boolean {
+        if (Net.isUsbPlugged(context)) return true
         val cm = context.getSystemService(ConnectivityManager::class.java)
         if (cm != null) {
             for (n in cm.allNetworks) {
@@ -85,17 +86,18 @@ object Inbox {
             val l = Drop.laptop
             val inFg = visible
             val onLan = inFg || hasLocalNetwork(context)
+            var relayUsed = false
             if (l != null && onLan) {
                 try {
                     if (l != key) { host = null; key = l; misses = 0 }
-                    val h = host ?: Net.reach(l).also { host = it }
+                    val h = host ?: Net.reach(l, context).also { host = it }
                     collect(context, l, h)
                     misses = 0
                 } catch (e: SessionOver) {
                     val trusted = if (Drop.autoReconnectState.value) Drop.isTrusted(l.fingerprint) else null
                     var reconnected = false
                     if (trusted != null) {
-                        val res = runCatching { Net.reconnect(trusted, Drop.deviceId(context)) }
+                        val res = runCatching { Net.reconnect(trusted, Drop.deviceId(context), context = context) }
                         val refreshed = res.getOrNull()
                         if (refreshed != null) {
                             reconnected = true
@@ -115,13 +117,29 @@ object Inbox {
                 } catch (e: Exception) {
                     host = null // laptop asleep or out of range
                     misses++
+                    if (Drop.cloudRelayState.value && l.relay.isNotEmpty()) {
+                        relayUsed = true
+                        pollRelay(context, l)
+                    }
                 }
             } else {
                 host = null
                 if (!onLan) misses = (misses + 1).coerceAtMost(5)
+                if (l != null && Drop.cloudRelayState.value && l.relay.isNotEmpty()) {
+                    relayUsed = true
+                    pollRelay(context, l)
+                }
             }
 
             val delayMs = when {
+                relayUsed -> {
+                    val powerSave = context.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
+                    when {
+                        inFg -> 15_000L
+                        powerSave -> 90_000L
+                        else -> 45_000L
+                    }
+                }
                 inFg -> if (host == null) 4000L else 1500L
                 !onLan || l == null -> 120_000L // asleep until Wi-Fi or connect wakes us
                 else -> {
@@ -139,25 +157,53 @@ object Inbox {
         }
     }
 
+    private fun deliverText(context: Context, l: Laptop, text: String) {
+        val inBg = !visible
+        main.post {
+            runCatching {
+                context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("QR Drop", text))
+            }
+            // do not send the laptop's own text back to it on the next scan
+            Drop.setLastAuto(context, text.hashCode())
+            Drop.remember(context, text)
+            Drop.received.add(0, In(text.take(80), text = text))
+            Drop.status = "✔ Text from laptop copied. Paste it anywhere"
+            runCatching { DropWidget.updateAll(context) }
+            if (inBg) notifyArrived(context, "Text from ${l.name}", text.take(120), null)
+        }
+    }
+
+    private fun deliverFile(context: Context, l: Laptop, name: String, uri: Uri?) {
+        val inBg = !visible
+        main.post {
+            if (uri == null) Drop.status = "$name is no longer on the laptop"
+            else {
+                Drop.received.add(0, In(name, uri = uri))
+                Drop.status = "✔ $name saved in Download/QRDrop"
+                runCatching { DropWidget.updateAll(context) }
+                if (inBg) notifyArrived(context, "Received from ${l.name}", "$name • Saved in Download/QRDrop", uri)
+            }
+        }
+    }
+
+    private fun pollRelay(context: Context, l: Laptop) {
+        runCatching {
+            Relay.poll(
+                context,
+                l,
+                onText = { text -> deliverText(context, l, text) },
+                onFile = { name, uri -> deliverFile(context, l, name, uri) }
+            )
+        }
+    }
+
     private fun collect(context: Context, l: Laptop, host: String) {
         val list = Net.inbox(l, host, Drop.lastIn(context))
         for (i in 0 until list.length()) {
             val o = list.getJSONObject(i)
             val id = o.getLong("id")
             if (o.getString("kind") == "text") {
-                val text = o.getString("text")
-                val inBg = !visible
-                main.post {
-                    runCatching {
-                        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("QR Drop", text))
-                    }
-                    // do not send the laptop's own text back to it on the next scan
-                    Drop.setLastAuto(context, text.hashCode())
-                    Drop.remember(context, text)
-                    Drop.received.add(0, In(text.take(80), text = text))
-                    Drop.status = "✔ Text from laptop copied. Paste it anywhere"
-                    if (inBg) notifyArrived(context, "Text from ${l.name}", text.take(120), null)
-                }
+                deliverText(context, l, o.getString("text"))
             } else {
                 val name = o.getString("name")
                 val size = o.getLong("size")
@@ -171,15 +217,7 @@ object Inbox {
                         main.post { Drop.status = "⬇ $name  $percent%" }
                     }
                 }
-                val inBg = !visible
-                main.post {
-                    if (uri == null) Drop.status = "$name is no longer on the laptop"
-                    else {
-                        Drop.received.add(0, In(name, uri = uri))
-                        Drop.status = "✔ $name saved in Download/QRDrop"
-                        if (inBg) notifyArrived(context, "Received from ${l.name}", "$name • Saved in Download/QRDrop", uri)
-                    }
-                }
+                deliverFile(context, l, name, uri)
             }
             Drop.setLastIn(context, id)
         }

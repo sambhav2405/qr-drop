@@ -677,10 +677,11 @@ class MainActivity : ComponentActivity() {
                                 val trustedEntry = Drop.isTrusted(laptop.fingerprint)
                                 Clay(Mint) {
                                     Text("💻 ${laptop.name}", fontWeight = FontWeight.Black, fontSize = 18.sp)
-                                    Text(
-                                        if (trustedEntry != null) "Trusted device · quick reconnect enabled" else "Temporary session · save as trusted to reconnect without scanning again",
-                                        color = Mute, fontSize = 12.sp
-                                    )
+                                    val sub = buildString {
+                                        append(if (trustedEntry != null) "Trusted device · quick reconnect enabled" else "Temporary session · save as trusted to reconnect without scanning again")
+                                        if (Net.isUsbPlugged(context)) append(" · 🔌 USB cable")
+                                    }
+                                    Text(sub, color = Mute, fontSize = 12.sp)
                                     Spacer(Modifier.height(10.dp))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         if (trustedEntry == null) Pill("🔐 Trust laptop", Teal, Color.White) { trustLaptop(laptop) }
@@ -762,6 +763,14 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
+                        item {
+                            ToggleCard(
+                                "Encrypted relay (different Wi-Fi / 5G)",
+                                "End-to-end encrypted via cloud relay (≤12 MB) when USB/same Wi-Fi is off",
+                                Drop.cloudRelayState.value, Sun, { Drop.setCloudRelay(context, it) }
+                            )
+                        }
+
                         if (Drop.trusted.isNotEmpty()) {
                             item {
                                 Clay(Sun) {
@@ -794,7 +803,7 @@ class MainActivity : ComponentActivity() {
                             Clay(Card) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
-                                        Text("QR Drop v1.9", fontWeight = FontWeight.Bold)
+                                        Text("QR Drop v2.0", fontWeight = FontWeight.Bold)
                                         Text("Check GitHub releases for app updates", fontSize = 12.sp, color = Mute)
                                     }
                                     Pill("Check update", Peach, Ink) { Updater.check(this@MainActivity, "qr-drop", "QRDrop.apk", byHand = true) }

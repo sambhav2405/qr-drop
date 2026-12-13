@@ -114,6 +114,7 @@ public class Ledger
     {
         lock (gate)
         {
+            if (!items.Any(i => i.State == "ok" && i.Expires != null)) return;
             bool changed = false;
             foreach (var item in items.ToList())
             {
@@ -199,6 +200,8 @@ public class Core
     public event Action Connected;
     X509Certificate2 cert;
     string fingerprint;
+    public string Fingerprint => fingerprint;
+    public string RelaySecret { get; private set; }
     readonly object nameGate = new();
     string batch;
     readonly List<string> batchPaths = new();
@@ -221,6 +224,7 @@ public class Core
     {
         cert = LoadCert();
         fingerprint = Convert.ToHexString(SHA256.HashData(cert.RawData)).ToLowerInvariant();
+        LoadRelaySecret();
         var listener = new TcpListener(IPAddress.Any, Port);
         listener.Start();
         new Thread(() =>
@@ -231,7 +235,35 @@ public class Core
                 Task.Factory.StartNew(() => Serve(client), TaskCreationOptions.LongRunning);
             }
         }) { IsBackground = true }.Start();
-        sweeper = new Timer(_ => { try { Ledger.Sweep(); } catch (IOException) { } }, null, 0, 5000);
+        sweeper = new Timer(_ => { try { Ledger.Sweep(); } catch (IOException) { } }, null, 30000, 30000);
+    }
+
+    void LoadRelaySecret()
+    {
+        var file = Path.Combine(Data, "relay.dat");
+        if (File.Exists(file))
+        {
+            try
+            {
+                var raw = ProtectedData.Unprotect(File.ReadAllBytes(file), Encoding.UTF8.GetBytes("QRDrop.Relay.v1"), DataProtectionScope.CurrentUser);
+                RelaySecret = Convert.ToBase64String(raw).Replace('+', '-').Replace('/', '_').TrimEnd('=');
+                return;
+            }
+            catch { }
+        }
+        RotateRelay();
+    }
+
+    public void RotateRelay()
+    {
+        var bytes = RandomNumberGenerator.GetBytes(24);
+        RelaySecret = Convert.ToBase64String(bytes).Replace('+', '-').Replace('/', '_').TrimEnd('=');
+        try
+        {
+            var prot = ProtectedData.Protect(bytes, Encoding.UTF8.GetBytes("QRDrop.Relay.v1"), DataProtectionScope.CurrentUser);
+            File.WriteAllBytes(Path.Combine(Data, "relay.dat"), prot);
+        }
+        catch { }
     }
 
     X509Certificate2 LoadCert()
@@ -256,8 +288,12 @@ public class Core
             .Where(a => a.AddressFamily == AddressFamily.InterNetwork && !a.ToString().StartsWith("169.254."))
             .Select(a => a.ToString()).Distinct().ToList();
 
-    public string QrText() =>
-        $"qrdrop://c?h={string.Join(",", LocalIps())}&p={Port}&t={Session.Get()}&f={fingerprint}&n={Uri.EscapeDataString(Environment.MachineName)}";
+    public string QrText()
+    {
+        var ips = LocalIps();
+        if (UsbBridge.Connected && !ips.Contains("127.0.0.1")) ips.Add("127.0.0.1");
+        return $"qrdrop://c?h={string.Join(",", ips)}&p={Port}&t={Session.Get()}&f={fingerprint}&r={RelaySecret}&n={Uri.EscapeDataString(Environment.MachineName)}";
+    }
 
     public static List<string> SafeRelParts(string rel, string fallbackName)
     {
@@ -459,7 +495,9 @@ public class Core
             var token = Session.Get();
             PhoneSeen = DateTime.UtcNow;
             Connected?.Invoke();
-            Reply(output, 200, JsonSerializer.Serialize(new { token, name = Environment.MachineName, hosts = LocalIps(), port = Port }));
+            var ips = LocalIps();
+            if (UsbBridge.Connected && !ips.Contains("127.0.0.1")) ips.Add("127.0.0.1");
+            Reply(output, 200, JsonSerializer.Serialize(new { token, name = Environment.MachineName, hosts = ips, port = Port, relay = RelaySecret }));
         }
         catch (JsonException) { Reply(output, 400, "{\"error\":\"bad\"}"); }
     }
