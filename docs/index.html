@@ -216,6 +216,18 @@ textarea:focus{border-color:var(--teal)}
   </div>
 </div>
 
+<div id="pwaUpdModal" class="modal-bg" role="dialog" aria-modal="true">
+  <div class="modal" style="max-width:410px;text-align:center">
+    <div style="font-size:34px">✨</div>
+    <h2 style="font-size:20px;font-weight:900;color:var(--coral)" id="pwaUpdTitle">New QR Drop Update</h2>
+    <p id="pwaUpdDesc" style="font-size:13px;color:var(--mute)">A newer version is ready. Update now?</p>
+    <div class="row" style="justify-content:center;margin-top:4px">
+      <button class="btn peach" id="btnPwaLater">Later</button>
+      <button class="btn coral" id="btnPwaNow">Update Now</button>
+    </div>
+  </div>
+</div>
+
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
 <script>
 (() => {
@@ -547,7 +559,26 @@ textarea:focus{border-color:var(--teal)}
 
   // PWA Service Worker & Install prompt (Android / Desktop Chrome / Edge + iOS Safari guide)
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    navigator.serviceWorker.register("./sw.js").then(reg => {
+      function promptSw(sw) {
+        $("pwaUpdTitle").textContent = "New QR Drop Web Update";
+        $("pwaUpdDesc").textContent = "A fresh version of the Web App / PWA is ready. Update now?";
+        $("btnPwaNow").onclick = () => { sw.postMessage({ type: "SKIP_WAITING" }); $("pwaUpdModal").classList.remove("open"); };
+        $("btnPwaLater").onclick = () => $("pwaUpdModal").classList.remove("open");
+        $("pwaUpdModal").classList.add("open");
+      }
+      if (reg.waiting) promptSw(reg.waiting);
+      reg.addEventListener("updatefound", () => {
+        const nw = reg.installing;
+        if (!nw) return;
+        nw.addEventListener("statechange", () => {
+          if (nw.state === "installed" && navigator.serviceWorker.controller) promptSw(nw);
+        });
+      });
+      setInterval(() => reg.update().catch(() => {}), 15 * 60 * 1000);
+    }).catch(() => {});
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => { if (!refreshing) { refreshing = true; location.reload(); } });
   }
   let deferredInstall = null;
   const isStandalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;

@@ -74,7 +74,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        Updater.check(this, "qr-drop", "QRDrop.apk")
         enableEdgeToEdge()
         Drop.load(this)
         Drop.loadAuto(this)
@@ -88,6 +87,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        Updater.check(this, "qr-drop", "QRDrop.apk")
         Inbox.start(this)
         SyncService.sync(this)
         runCatching { getSystemService(ClipboardManager::class.java).addPrimaryClipChangedListener(clipListener) }
@@ -794,7 +794,7 @@ class MainActivity : ComponentActivity() {
                             Clay(Card) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
-                                        Text("QR Drop v2.3", fontWeight = FontWeight.Bold)
+                                        Text("QR Drop v2.4", fontWeight = FontWeight.Bold)
                                         Text("Check GitHub releases for app updates", fontSize = 12.sp, color = Mute)
                                     }
                                     Pill("Check update", Peach, Ink) { Updater.check(this@MainActivity, "qr-drop", "QRDrop.apk", byHand = true) }

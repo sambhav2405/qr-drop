@@ -138,6 +138,7 @@ public sealed class WebHost : IDisposable
                 if (method == "OPTIONS") { WriteReply(stream, 204, "text/plain", Array.Empty<byte>()); return; }
                 if (method == "GET" && (path == "/" || path == "/web")) { WriteReply(stream, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(HtmlPage())); return; }
                 if (method == "GET" && path == "/api/info") { HandleInfo(stream); return; }
+                if (method == "GET" && path == "/api/update") { HandleUpdate(stream, query.GetValueOrDefault("force") == "1"); return; }
                 if (method == "GET" && path == "/api/file") { HandleDownloadReceived(stream, query.GetValueOrDefault("id")); return; }
                 if (method == "GET" && path == "/api/out") { HandleDownloadOutbox(stream, query.GetValueOrDefault("id")); return; }
 
@@ -261,6 +262,51 @@ public sealed class WebHost : IDisposable
         });
     }
 
+    DateTime lastUpdUtc = DateTime.MinValue;
+    string cachedUpdJson;
+    static readonly System.Net.Http.HttpClient updHttp = new() { Timeout = TimeSpan.FromSeconds(8) };
+
+    void HandleUpdate(Stream stream, bool force)
+    {
+        if (!force && cachedUpdJson != null && DateTime.UtcNow - lastUpdUtc < TimeSpan.FromMinutes(10))
+        {
+            WriteReply(stream, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(cachedUpdJson));
+            return;
+        }
+        try
+        {
+            using var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, "https://api.github.com/repos/sambhav2405/qr-drop/releases/latest");
+            req.Headers.UserAgent.ParseAdd("app-updater");
+            using var resp = updHttp.Send(req);
+            if (!resp.IsSuccessStatusCode) { WriteJson(stream, 200, new { hasUpdate = false }); return; }
+            using var doc = JsonDocument.Parse(resp.Content.ReadAsStream());
+            var r = doc.RootElement;
+            var latestStr = r.GetProperty("tag_name").GetString().TrimStart('v');
+            var latest = Version.Parse(latestStr);
+            var asmVer = typeof(WebHost).Assembly.GetName().Version ?? new Version(2, 0, 0);
+            var mine = new Version(asmVer.Major, Math.Max(asmVer.Minor, 0), Math.Max(asmVer.Build, 0));
+            var lat3 = new Version(latest.Major, Math.Max(latest.Minor, 0), Math.Max(latest.Build, 0));
+            string assetName = OperatingSystem.IsMacOS()
+                ? (System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.Arm64 ? "QRDrop-macOS-arm64.tar.gz" : "QRDrop-macOS-x64.tar.gz")
+                : (OperatingSystem.IsLinux() ? "QRDrop-Linux-x64.tar.gz" : "QRDrop-Setup.exe");
+            string dlUrl = null;
+            foreach (var f in r.GetProperty("assets").EnumerateArray())
+                if (f.GetProperty("name").GetString() == assetName) dlUrl = f.GetProperty("browser_download_url").GetString();
+            var notes = r.TryGetProperty("body", out var b) ? b.GetString() : "";
+            cachedUpdJson = JsonSerializer.Serialize(new
+            {
+                hasUpdate = lat3 > mine && dlUrl != null,
+                latest = $"{lat3.Major}.{lat3.Minor}" + (lat3.Build > 0 ? $".{lat3.Build}" : ""),
+                mine = $"{mine.Major}.{mine.Minor}" + (mine.Build > 0 ? $".{mine.Build}" : ""),
+                notes,
+                url = dlUrl ?? "https://github.com/sambhav2405/qr-drop/releases/latest"
+            });
+            lastUpdUtc = DateTime.UtcNow;
+            WriteReply(stream, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(cachedUpdJson));
+        }
+        catch { WriteJson(stream, 200, new { hasUpdate = false }); }
+    }
+
     void HandleDownloadReceived(Stream stream, string id)
     {
         var item = core.Ledger.Snapshot().FirstOrDefault(i => i.Id == id && i.Kind == "file");
@@ -322,6 +368,9 @@ textarea{width:100%;min-height:80px;border:1.5px solid rgba(74,42,34,.12);border
 .badge.file{background:var(--peach)}.badge.link{background:var(--mint)}
 .toast{margin-top:8px;padding:8px 12px;border-radius:12px;background:var(--mint);color:#114E40;font-weight:700;font-size:12.5px;display:none}
 .toast.show{display:block}
+.upd-bg{position:fixed;inset:0;background:rgba(43,25,20,.45);backdrop-filter:blur(6px);display:none;place-items:center;padding:18px;z-index:99}
+.upd-bg.open{display:grid}
+.upd-card{background:var(--card);border-radius:26px;padding:22px;max-width:410px;width:100%;box-shadow:0 24px 60px rgba(0,0,0,.35);text-align:center;display:flex;flex-direction:column;gap:10px}
 </style>
 </head>
 <body>
@@ -335,6 +384,7 @@ textarea{width:100%;min-height:80px;border:1.5px solid rgba(74,42,34,.12);border
       <span id=""stateBadge"" class=""pill peach"">Offline</span>
       <button class=""pill mint"" id=""btnUsb"">🔌 Check USB</button>
       <button class=""pill sun"" id=""btnRelay"">☁ Relay</button>
+      <button class=""pill soft"" id=""btnCheckUpd"">↻ Update</button>
     </div>
   </div>
 
@@ -376,6 +426,20 @@ textarea{width:100%;min-height:80px;border:1.5px solid rgba(74,42,34,.12);border
         </div>
         <div id=""feed"" class=""feed""></div>
       </div>
+    </div>
+  </div>
+</div>
+
+<div id=""updModal"" class=""upd-bg"">
+  <div class=""upd-card"">
+    <div style=""font-size:34px"">✨</div>
+    <h2 style=""color:var(--coral);font-size:21px;font-weight:900"">New QR Drop Update</h2>
+    <div><span id=""updVer"" class=""pill mint"" style=""cursor:default""></span></div>
+    <div id=""updNotes"" style=""background:var(--back);border-radius:14px;padding:10px 12px;font-size:12.5px;text-align:left;max-height:130px;overflow:auto;display:none""></div>
+    <small style=""color:var(--mute)"">Your saved files &amp; pairings stay intact.</small>
+    <div class=""row"" style=""justify-content:center;margin-top:4px"">
+      <button class=""pill peach"" id=""btnUpdLater"">Later</button>
+      <a class=""pill coral"" id=""btnUpdNow"" target=""_blank"">Update Now</a>
     </div>
   </div>
 </div>
@@ -434,6 +498,22 @@ const dz=$(""dz"");dz.onclick=()=>$(""fIn"").click();
 dz.ondragover=e=>{e.preventDefault();dz.classList.add(""drag"")};dz.ondragleave=()=>dz.classList.remove(""drag"");
 dz.ondrop=e=>{e.preventDefault();dz.classList.remove(""drag"");sendFiles(e.dataTransfer.files)};
 load(); setInterval(load, 2500);
+async function checkHostUpdate(force=false){
+  try{
+    const r=await fetch(""/api/update""+(force?""?force=1"":"""")); const u=await r.json();
+    if(!u.hasUpdate){ if(force) say(""✔ Running latest version""); return; }
+    const snooze=localStorage.getItem(""qrdrop_upd_snooze"");
+    const snoozeAt=+(localStorage.getItem(""qrdrop_upd_at"")||0);
+    if(!force && snooze===u.latest && Date.now()-snoozeAt < 12*3600*1000) return;
+    $(""updVer"").textContent=`v${u.latest}  •  Installed v${u.mine}`;
+    if(u.notes){$(""updNotes"").style.display=""block"";$(""updNotes"").textContent=u.notes;} else $(""updNotes"").style.display=""none"";
+    $(""btnUpdNow"").href=u.url;
+    $(""btnUpdLater"").onclick=()=>{localStorage.setItem(""qrdrop_upd_snooze"",u.latest);localStorage.setItem(""qrdrop_upd_at"",Date.now());$(""updModal"").classList.remove(""open"");};
+    $(""updModal"").classList.add(""open"");
+  }catch{}
+}
+$(""btnCheckUpd"").onclick=()=>checkHostUpdate(true);
+checkHostUpdate(false); setInterval(()=>checkHostUpdate(false), 15*60*1000);
 </script>
 </body>
 </html>";

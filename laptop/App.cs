@@ -569,6 +569,7 @@ public class MainWindow : Window
         Topmost = true; Topmost = false;
         Activate();
         SetForegroundWindow(new WindowInteropHelper(this).Handle);
+        Updater.Check(false);
     }
 
     void DrawQr()

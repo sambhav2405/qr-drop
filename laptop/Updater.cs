@@ -17,10 +17,13 @@ public static class Updater
 {
     const string Latest = "https://api.github.com/repos/sambhav2405/qr-drop/releases/latest";
     static bool busy;
+    static DateTime lastCheckUtc = DateTime.MinValue;
+    static Version snoozedVer;
+    static DateTime snoozedAtUtc = DateTime.MinValue;
 
     public static void Watch()
     {
-        var timer = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(20) };
         timer.Tick += (_, _) => Check(false);
         timer.Start();
         Check(false);
@@ -30,12 +33,14 @@ public static class Updater
     public static async void Check(bool byHand)
     {
         if (busy) return;
+        if (!byHand && DateTime.UtcNow - lastCheckUtc < TimeSpan.FromMinutes(10)) return;
         busy = true;
         try
         {
             var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
             http.DefaultRequestHeaders.UserAgent.ParseAdd("app-updater");
             using var release = JsonDocument.Parse(await http.GetStringAsync(Latest));
+            lastCheckUtc = DateTime.UtcNow;
             var root = release.RootElement;
             var latest = Three(Version.Parse(root.GetProperty("tag_name").GetString().TrimStart('v')));
             var mine = Three(Assembly.GetExecutingAssembly().GetName().Version);
@@ -47,8 +52,10 @@ public static class Updater
                 if (byHand) MessageBox.Show($"You already have the newest version ({mine.Major}.{mine.Minor}).", "QR Drop");
                 return;
             }
+            if (!byHand && snoozedVer == latest && DateTime.UtcNow - snoozedAtUtc < TimeSpan.FromHours(12)) return;
             var notes = root.TryGetProperty("body", out var body) ? body.GetString() : "";
-            new UpdateWindow(http, url, latest, mine, notes).ShowDialog();
+            var dlg = new UpdateWindow(http, url, latest, mine, notes);
+            if (dlg.ShowDialog() != true) { snoozedVer = latest; snoozedAtUtc = DateTime.UtcNow; }
         }
         catch (Exception)
         {
