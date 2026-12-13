@@ -24,10 +24,11 @@ object Updater {
     private const val OWNER = "sambhav2405"
     private const val EVERY = 6 * 60 * 60 * 1000L
 
-    fun check(activity: Activity, repo: String, asset: String) {
+    fun check(activity: Activity, repo: String, asset: String, byHand: Boolean = false) {
         val app = activity.applicationContext
         val prefs = app.getSharedPreferences("updater", Context.MODE_PRIVATE)
-        if (System.currentTimeMillis() - prefs.getLong("asked", 0) < EVERY) return
+        if (!byHand && System.currentTimeMillis() - prefs.getLong("asked", 0) < EVERY) return
+        if (byHand) Toast.makeText(app, "Checking for update…", Toast.LENGTH_SHORT).show()
         thread {
             try {
                 val link = URL("https://api.github.com/repos/$OWNER/$repo/releases/latest").openConnection() as HttpURLConnection
@@ -35,12 +36,18 @@ object Updater {
                 link.readTimeout = 10_000
                 link.setRequestProperty("Accept", "application/vnd.github+json")
                 link.setRequestProperty("User-Agent", "app-updater")
-                if (link.responseCode != 200) return@thread
+                if (link.responseCode != 200) {
+                    if (byHand) Handler(Looper.getMainLooper()).post { Toast.makeText(app, "Could not check (${link.responseCode})", Toast.LENGTH_SHORT).show() }
+                    return@thread
+                }
                 val release = JSONObject(link.inputStream.bufferedReader().use { it.readText() })
                 prefs.edit().putLong("asked", System.currentTimeMillis()).apply()
                 val latest = release.getString("tag_name").removePrefix("v")
                 val mine = app.packageManager.getPackageInfo(app.packageName, 0).versionName ?: return@thread
-                if (!newer(latest, mine)) return@thread
+                if (!newer(latest, mine)) {
+                    if (byHand) Handler(Looper.getMainLooper()).post { Toast.makeText(app, "You have the latest version ($mine)", Toast.LENGTH_SHORT).show() }
+                    return@thread
+                }
                 val files = release.getJSONArray("assets")
                 val url = (0 until files.length()).map { files.getJSONObject(it) }
                     .firstOrNull { it.getString("name") == asset }?.getString("browser_download_url") ?: return@thread
@@ -54,7 +61,7 @@ object Updater {
                         .show()
                 }
             } catch (_: Exception) {
-                // no internet or GitHub busy: try another time
+                if (byHand) Handler(Looper.getMainLooper()).post { Toast.makeText(app, "Could not check. Is internet on?", Toast.LENGTH_SHORT).show() }
             }
         }
     }

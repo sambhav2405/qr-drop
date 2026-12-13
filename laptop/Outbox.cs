@@ -12,6 +12,7 @@ public class OutItem
     public string Kind, Name, Text, FilePath;   // kind: file or text
     public long Size;
     public bool Delivered;
+    public bool AutoClip;
 }
 
 public class Outbox
@@ -38,10 +39,54 @@ public class Outbox
         if (!string.IsNullOrWhiteSpace(text) && text.Length <= 500_000) Add(new OutItem { Kind = "text", Text = text });
     }
 
-    public void AddFile(string path)
+    /// Auto-synced clipboard replaces any older unsent auto-clip item so the queue never piles up.
+    public void AddAutoText(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || text.Length > 500_000) return;
+        lock (gate)
+        {
+            items.RemoveAll(i => i.AutoClip && !i.Delivered);
+            var item = new OutItem { Kind = "text", Text = text, AutoClip = true };
+            item.Id = last = Math.Max(last + 1, DateTime.UtcNow.Ticks);
+            items.Add(item);
+            Version++;
+        }
+    }
+
+    public void AddFile(string path, string displayName = null)
     {
         var info = new FileInfo(path);
-        if (info.Exists) Add(new OutItem { Kind = "file", Name = info.Name, FilePath = info.FullName, Size = info.Length });
+        if (info.Exists) Add(new OutItem { Kind = "file", Name = (displayName ?? info.Name).Replace('\\', '/'), FilePath = info.FullName, Size = info.Length });
+    }
+
+    public int AddFolder(string dirPath)
+    {
+        var dir = new DirectoryInfo(dirPath);
+        if (!dir.Exists) return 0;
+        var rootName = dir.Name;
+        int count = 0;
+        var stack = new Stack<DirectoryInfo>();
+        stack.Push(dir);
+        while (stack.Count > 0 && count < 2000)
+        {
+            var cur = stack.Pop();
+            try
+            {
+                foreach (var sub in cur.EnumerateDirectories())
+                    if ((sub.Attributes & FileAttributes.ReparsePoint) == 0) stack.Push(sub);
+                foreach (var file in cur.EnumerateFiles())
+                {
+                    if ((file.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    var rel = Path.GetRelativePath(dir.FullName, file.FullName).Replace('\\', '/');
+                    AddFile(file.FullName, $"{rootName}/{rel}");
+                    count++;
+                    if (count >= 2000) break;
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        return count;
     }
 
     List<OutItem> Live()

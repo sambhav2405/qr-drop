@@ -75,17 +75,20 @@ public class Ledger
         }
     }
 
-    public Item AddFile(string file, long ttlSeconds)
+    public Item AddFile(string file, long ttlSeconds, string displayName = null)
     {
         var info = new FileInfo(file);
-        return Add(new Item { Kind = "file", Name = info.Name, Size = info.Length, Written = info.LastWriteTimeUtc.Ticks, FileId = FileIdOf(file) }, ttlSeconds);
+        var name = string.IsNullOrEmpty(displayName) ? info.Name : displayName.Replace('\\', '/');
+        return Add(new Item { Kind = "file", Name = name, Size = info.Length, Written = info.LastWriteTimeUtc.Ticks, FileId = FileIdOf(file) }, ttlSeconds);
     }
 
     public string PathOf(Item item)
     {
         var name = item.Name;
-        if (string.IsNullOrEmpty(name) || name != Path.GetFileName(name) || name is "." or "..") return null;
-        return Path.Combine(received, name);
+        if (string.IsNullOrEmpty(name)) return null;
+        var segs = name.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segs.Length == 0 || segs.Any(s => s is "." or ".." || s.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)) return null;
+        return Path.Combine(new[] { received }.Concat(segs).ToArray());
     }
 
     // Returns the new state, or null to try again later.
@@ -197,6 +200,7 @@ public class Core
     readonly object nameGate = new();
     string batch;
     readonly List<string> batchPaths = new();
+    readonly Dictionary<string, string> batchFolders = new();
     Timer sweeper;
 
     public Core(string root)
@@ -251,6 +255,14 @@ public class Core
 
     public string QrText() =>
         $"qrdrop://c?h={string.Join(",", LocalIps())}&p={Port}&t={Session.Get()}&f={fingerprint}&n={Uri.EscapeDataString(Environment.MachineName)}";
+
+    public static List<string> SafeRelParts(string rel, string fallbackName)
+    {
+        var raw = string.IsNullOrWhiteSpace(rel) ? Array.Empty<string>() : rel.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var parts = raw.Where(p => p is not "." and not "..").Take(12).Select(SafeName).ToList();
+        if (parts.Count == 0) parts.Add(SafeName(fallbackName));
+        return parts;
+    }
 
     public static string SafeName(string name)
     {
@@ -352,7 +364,7 @@ public class Core
                 else if (request[0] == "GET" && parts[0] == "/file") SendFile(tls, query.GetValueOrDefault("id"));
                 else if (request[0] == "GET" && parts[0] == "/hello") { Connected?.Invoke(); Reply(tls, 200, "{\"ok\":true}"); }
                 else if (request[0] == "POST" && parts[0] == "/text") Text(input, tls, head, ttl);
-                else if (request[0] == "POST" && parts[0] == "/upload") Upload(input, tls, head, query.GetValueOrDefault("name"), ttl, query.GetValueOrDefault("loc"));
+                else if (request[0] == "POST" && parts[0] == "/upload") Upload(input, tls, head, query.GetValueOrDefault("name"), query.GetValueOrDefault("rel"), ttl, query.GetValueOrDefault("loc"));
                 else Reply(tls, 404, "{\"error\":\"path\"}");
             }
         }
@@ -395,29 +407,55 @@ public class Core
         Reply(output, 200, "{\"ok\":true}");
     }
 
-    void Upload(Stream input, Stream output, Dictionary<string, string> head, string rawName, long ttl, string locationBatch)
+    void Upload(Stream input, Stream output, Dictionary<string, string> head, string rawName, string rawRel, long ttl, string locationBatch)
     {
-        var name = SafeName(rawName);
+        var relParts = SafeRelParts(rawRel, rawName);
+        var name = relParts[^1];
         long total = long.TryParse(head.GetValueOrDefault("content-length"), out var t) ? t : -1;
         if (total > new DriveInfo(Path.GetPathRoot(Received)).AvailableFreeSpace - (200L << 20)) { Reply(output, 507, "{\"error\":\"disk full\"}"); return; }
         var id = Guid.NewGuid().ToString("N");
         var part = Path.Combine(Partial, id);
-        var progress = Active[id] = new Progress { Name = name, Total = total };
+        var progress = Active[id] = new Progress { Name = string.Join("/", relParts), Total = total };
         try
         {
             using (var file = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 17))
                 CopyBody(input, head, file, n => { progress.Done += n; Session.Touch(); });
             string final;
+            string displayRel;
             lock (nameGate)
             {
-                final = Path.Combine(Received, name);
-                for (int n = 1; File.Exists(final) || Directory.Exists(final); n++)
-                    final = Path.Combine(Received, $"{Path.GetFileNameWithoutExtension(name)} ({n}){Path.GetExtension(name)}");
+                if (relParts.Count > 1)
+                {
+                    var bKey = $"{locationBatch ?? ""}:{relParts[0]}";
+                    if (!batchFolders.TryGetValue(bKey, out var rootFolder))
+                    {
+                        rootFolder = relParts[0];
+                        for (int n = 1; Directory.Exists(Path.Combine(Received, rootFolder)) || File.Exists(Path.Combine(Received, rootFolder)); n++)
+                            rootFolder = $"{relParts[0]} ({n})";
+                        if (batchFolders.Count > 200) batchFolders.Clear();
+                        batchFolders[bKey] = rootFolder;
+                    }
+                    relParts[0] = rootFolder;
+                    displayRel = string.Join("/", relParts);
+                    var dir = Path.Combine(new[] { Received }.Concat(relParts.Take(relParts.Count - 1)).ToArray());
+                    Directory.CreateDirectory(dir);
+                    final = Path.Combine(dir, name);
+                    for (int n = 1; File.Exists(final) || Directory.Exists(final); n++)
+                        final = Path.Combine(dir, $"{Path.GetFileNameWithoutExtension(name)} ({n}){Path.GetExtension(name)}");
+                    displayRel = Path.GetRelativePath(Received, final).Replace('\\', '/');
+                }
+                else
+                {
+                    final = Path.Combine(Received, name);
+                    for (int n = 1; File.Exists(final) || Directory.Exists(final); n++)
+                        final = Path.Combine(Received, $"{Path.GetFileNameWithoutExtension(name)} ({n}){Path.GetExtension(name)}");
+                    displayRel = Path.GetFileName(final);
+                }
                 File.Move(part, final);
             }
             // mark as downloaded, so Windows warns before running it
             try { File.WriteAllText(final + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n"); } catch (IOException) { }
-            var item = Ledger.AddFile(final, ttl);
+            var item = Ledger.AddFile(final, ttl, displayRel);
             if (!string.IsNullOrEmpty(locationBatch))
                 lock (nameGate) // several files sent together: copy all their locations
                 {

@@ -50,6 +50,12 @@ class MainActivity : ComponentActivity() {
     private var ttl by mutableLongStateOf(0L)
     private var confirm by mutableStateOf<Laptop?>(null)
     private var clipWanted = false
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        if (hasWindowFocus() && Drop.autoClipState.value && Drop.laptop != null) {
+            readClip()?.let { (text, _) -> if (text != null) Drop.remember(this, text) }
+            autoSend()
+        }
+    }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -68,9 +74,11 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         Inbox.start(this)
+        runCatching { getSystemService(ClipboardManager::class.java).addPrimaryClipChangedListener(clipListener) }
     }
 
     override fun onStop() {
+        runCatching { getSystemService(ClipboardManager::class.java).removePrimaryClipChangedListener(clipListener) }
         Inbox.stop()
         super.onStop()
     }
@@ -86,7 +94,7 @@ class MainActivity : ComponentActivity() {
         if (!hasFocus) return
         window.decorView.post {
             readClip()?.let { (text, _) -> if (text != null) Drop.remember(this, text) }
-            if (clipWanted) {
+            if (clipWanted || (Drop.autoClipState.value && Drop.laptop != null)) {
                 clipWanted = false
                 autoSend()
             }
@@ -205,6 +213,19 @@ class MainActivity : ComponentActivity() {
         val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             Drop.pending.addAll(uris.mapNotNull { Drop.fileOut(context, it) })
         }
+        val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+            if (tree != null) {
+                Drop.status = "Reading folder…"
+                Thread {
+                    val items = Drop.folderOut(context, tree, ttl)
+                    runOnUiThread {
+                        if (items.isEmpty()) Drop.status = "That folder is empty"
+                        else if (Drop.laptop != null) Drop.send(context, items)
+                        else { Drop.pending.addAll(items); Drop.status = "Added ${items.size} files from folder" }
+                    }
+                }.start()
+            }
+        }
         val laptop = Drop.laptop
 
         LazyColumn(
@@ -262,9 +283,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
             item {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Pill("📄 Pick files", Teal, Color.White, Modifier.weight(1f)) { pick.launch(arrayOf("*/*")) }
-                    Pill("📋 Send copied", Sun, modifier = Modifier.weight(1f)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Pill("📄 Files", Teal, Color.White, Modifier.weight(1f)) { pick.launch(arrayOf("*/*")) }
+                    Pill("📁 Folder", Peach, Ink, Modifier.weight(1f)) { pickFolder.launch(null) }
+                    Pill("📋 Copied", Sun, Ink, Modifier.weight(1f)) {
                         val clip = readClip()
                         val out = clip?.let { (text, uri) -> if (text != null) Out(text.take(80), text = text) else Drop.fileOut(context, uri!!, ttl) }
                         when {
@@ -321,8 +343,8 @@ class MainActivity : ComponentActivity() {
                 Clay {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("Send copied text on scan", fontWeight = FontWeight.Bold)
-                            Text("Then just press Ctrl+V on the laptop", color = Mute, fontSize = 13.sp)
+                            Text("Auto-sync clipboard", fontWeight = FontWeight.Bold)
+                            Text("Copies sync automatically when connected", color = Mute, fontSize = 13.sp)
                         }
                         Switch(Drop.autoClipState.value, { Drop.setAuto(context, it) })
                     }
@@ -331,6 +353,8 @@ class MainActivity : ComponentActivity() {
             item {
                 Text("Copy history", fontWeight = FontWeight.Black, fontSize = 20.sp)
                 Text("Android does not share old clipboard items. This list has what was copied while QR Drop was open, or what you sent to it (select text → QR Drop).", color = Mute, fontSize = 12.sp)
+                Spacer(Modifier.height(8.dp))
+                Pill("Check for update (v1.5)", Card, Mute) { Updater.check(this@MainActivity, "qr-drop", "QRDrop.apk", byHand = true) }
             }
             itemsIndexed(Drop.history.toList()) { _, text ->
                 Clay {

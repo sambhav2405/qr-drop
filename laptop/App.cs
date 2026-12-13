@@ -1,10 +1,12 @@
-// Window, tray, Ctrl+Alt+Q.
+// Window, tray, Ctrl+Alt+Q, clipboard sync, folder transfer, right-click Send to phone.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -27,9 +29,18 @@ public static class Program
     {
         if (args.Length == 1 && args[0] == "--firewall") { Environment.ExitCode = Setup.Firewall(); return; }
         if (Setup.IsSetup) { Setup.Install(args); return; }
+
+        var sendPaths = args.Where(a => !a.StartsWith("--") && (File.Exists(a) || Directory.Exists(a))).ToArray();
+        bool fromSendArg = args.Contains("--send") || sendPaths.Length > 0;
+
         using var show = new EventWaitHandle(false, EventResetMode.AutoReset, "QRDrop-show");
         using var one = new Mutex(true, "QRDrop-one", out bool first);
-        if (!first) { show.Set(); return; }
+        if (!first)
+        {
+            if (sendPaths.Length > 0) SendToPipe(sendPaths);
+            else show.Set();
+            return;
+        }
 
         // the exe lives in <root>\app
         var root = Directory.GetParent(AppContext.BaseDirectory.TrimEnd('\\')).FullName;
@@ -38,10 +49,47 @@ public static class Program
         try { core.Start(); }
         catch (System.Net.Sockets.SocketException e) { MessageBox.Show("Port " + Core.Port + " is busy: " + e.Message, "QR Drop"); return; }
         var window = new MainWindow(core, !args.Contains("--no-autostart"));
+
         new Thread(() => { while (true) { show.WaitOne(); app.Dispatcher.BeginInvoke(window.ShowQr); } }) { IsBackground = true }.Start();
-        if (!args.Contains("--hidden")) window.ShowQr();
+        new Thread(() => PipeServer(app, window)) { IsBackground = true }.Start();
+
+        if (sendPaths.Length > 0) app.Dispatcher.BeginInvoke(() => window.EnqueuePaths(sendPaths));
+        else if (!args.Contains("--hidden") && !fromSendArg) window.ShowQr();
+
         app.Startup += (_, _) => Updater.Watch();
         app.Run();
+    }
+
+    static void SendToPipe(string[] paths)
+    {
+        try
+        {
+            using var client = new NamedPipeClientStream(".", "QRDrop-pipe", PipeDirection.Out);
+            client.Connect(2000);
+            using var writer = new StreamWriter(client, Encoding.UTF8);
+            foreach (var p in paths) writer.WriteLine(p);
+            writer.Flush();
+        }
+        catch { }
+    }
+
+    static void PipeServer(Application app, MainWindow window)
+    {
+        while (true)
+        {
+            try
+            {
+                using var server = new NamedPipeServerStream("QRDrop-pipe", PipeDirection.In, 4);
+                server.WaitForConnection();
+                using var reader = new StreamReader(server, Encoding.UTF8);
+                var paths = new List<string>();
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                    if (File.Exists(line) || Directory.Exists(line)) paths.Add(line);
+                if (paths.Count > 0) app.Dispatcher.BeginInvoke(() => window.EnqueuePaths(paths.ToArray()));
+            }
+            catch { Thread.Sleep(200); }
+        }
     }
 }
 
@@ -64,17 +112,26 @@ public class MainWindow : Window
     int shownVersion = -1;
     string qrData;
 
+    bool autoClipEnabled;
+    readonly string autoClipPath;
+    int lastPhoneClipHash;
+    int lastAutoSentHash;
+    DateTime suppressClipUntil = DateTime.MinValue;
+
     public MainWindow(Core core, bool mayAutoStart)
     {
         this.core = core;
         Title = "QR Drop";
-        Width = 940; Height = 660; MinWidth = 860; MinHeight = 600;
+        Width = 960; Height = 680; MinWidth = 860; MinHeight = 600;
         Background = Back;
         FontFamily = new FontFamily("Segoe UI");
         Foreground = Ink;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         var iconUri = new Uri("pack://application:,,,/app.ico");
         Icon = BitmapFrame.Create(iconUri);
+
+        autoClipPath = Path.Combine(core.Data, "auto-clip");
+        autoClipEnabled = !File.Exists(autoClipPath) || File.ReadAllText(autoClipPath).Trim() != "0";
 
         var grid = new Grid { Margin = new Thickness(18) };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(360) });
@@ -93,12 +150,25 @@ public class MainWindow : Window
         left.Children.Add(share);
         left.Children.Add(Text("No camera? Send the picture to your own phone and use “Scan from a photo”. Share it only with your own phone.", 11, Mute, center: true));
         left.Children.Add(Text("Open from anywhere:  Ctrl + Alt + Q", 13, Ink, FontWeights.SemiBold, center: true));
-        var auto = new CheckBox { Content = "Start with Windows", Foreground = Ink, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 10, 0, 8) };
+
+        var auto = new CheckBox { Content = "Start with Windows", Foreground = Ink, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 10, 0, 4) };
         using (var key = Registry.CurrentUser.OpenSubKey(RunKey)) auto.IsChecked = key?.GetValue("QRDrop") != null;
         var firstRun = Path.Combine(core.Data, "first-run-done");
         auto.Click += (_, _) => SetAutoStart(auto.IsChecked == true);
         if (mayAutoStart && !File.Exists(firstRun)) { SetAutoStart(true); auto.IsChecked = true; File.WriteAllText(firstRun, ""); }
         left.Children.Add(auto);
+
+        var ctxMenu = new CheckBox { Content = "Right-click “Send to phone”", Foreground = Ink, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2, 0, 8) };
+        var ctxSetupFlag = Path.Combine(core.Data, "ctx-menu-done");
+        if (mayAutoStart && !File.Exists(ctxSetupFlag))
+        {
+            Setup.RegisterContextMenu(Environment.ProcessPath, true);
+            File.WriteAllText(ctxSetupFlag, "");
+        }
+        ctxMenu.IsChecked = Setup.IsContextMenuEnabled();
+        ctxMenu.Click += (_, _) => Setup.RegisterContextMenu(Environment.ProcessPath, ctxMenu.IsChecked == true);
+        left.Children.Add(ctxMenu);
+
         left.Children.Add(Pill("New code (disconnect old phone)", Peach, Ink, () => { core.Session.Reset(); core.Outbox.Clear(); qrData = null; DrawQr(); status.Text = "New code ready"; }));
         var version = typeof(MainWindow).Assembly.GetName().Version;
         var check = Pill($"Check for update  (v{version.Major}.{version.Minor})", Card, Mute, () => Updater.Check(true));
@@ -123,8 +193,19 @@ public class MainWindow : Window
             var dialog = new OpenFileDialog { Multiselect = true };
             if (dialog.ShowDialog(this) == true) foreach (var f in dialog.FileNames) core.Outbox.AddFile(f);
         }));
+        sendRow.Children.Add(Pill("Choose folder", Sun, Ink, ChooseFolder));
         send.Children.Add(sendRow);
-        send.Children.Add(Text("Or drop files on this window. Keep QR Drop open on the phone.", 11, Mute));
+
+        var clipSync = new CheckBox { Content = "Auto-sync clipboard (copy here, paste on phone)", IsChecked = autoClipEnabled, Foreground = Ink, Margin = new Thickness(0, 4, 0, 2) };
+        clipSync.Click += (_, _) =>
+        {
+            autoClipEnabled = clipSync.IsChecked == true;
+            try { File.WriteAllText(autoClipPath, autoClipEnabled ? "1" : "0"); } catch { }
+            status.Text = autoClipEnabled ? "✔ Auto clipboard sync on" : "Auto clipboard sync off";
+        };
+        send.Children.Add(clipSync);
+
+        send.Children.Add(Text("Or drop files/folders here, or right-click any file → Send to phone.", 11, Mute));
         send.Children.Add(new ScrollViewer { Content = outList, MaxHeight = 110, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
         var sendCard = Raised(send, Card, 22, 14);
         DockPanel.SetDock(sendCard, Dock.Top);
@@ -132,9 +213,8 @@ public class MainWindow : Window
         AllowDrop = true;
         Drop += (_, e) =>
         {
-            if (e.Data.GetData(DataFormats.FileDrop) is not string[] files) return;
-            foreach (var f in files) // not the received cards being dragged out
-                if (Path.GetDirectoryName(f) != core.Received) core.Outbox.AddFile(f);
+            if (e.Data.GetData(DataFormats.FileDrop) is not string[] paths) return;
+            EnqueuePaths(paths, showWindowIfOffline: false);
         };
 
         var head = new DockPanel();
@@ -167,6 +247,8 @@ public class MainWindow : Window
         KeyDown += (_, e) => { if (e.Key == Key.Escape) Hide(); };
         var handle = new WindowInteropHelper(this).EnsureHandle();
         HwndSource.FromHwnd(handle).AddHook(Hook);
+        AddClipboardFormatListener(handle);
+        Closed += (_, _) => RemoveClipboardFormatListener(handle);
         if (!RegisterHotKey(handle, 1, 0x0001 | 0x0002 | 0x4000, 'Q')) status.Text = "Ctrl+Alt+Q is used by another app";
 
         core.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
@@ -178,11 +260,67 @@ public class MainWindow : Window
 
     [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool AddClipboardFormatListener(IntPtr hwnd);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
 
     IntPtr Hook(IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled)
     {
         if (msg == 0x0312) { ShowQr(); handled = true; }
+        else if (msg == 0x031D) OnClipboardChanged();
         return IntPtr.Zero;
+    }
+
+    void OnClipboardChanged()
+    {
+        if (!autoClipEnabled || DateTime.UtcNow < suppressClipUntil) return;
+        if (core.PhoneSeen == default || DateTime.UtcNow - core.PhoneSeen > TimeSpan.FromMinutes(30)) return;
+        try
+        {
+            if (Clipboard.ContainsFileDropList() || !Clipboard.ContainsText()) return;
+            var text = Clipboard.GetText();
+            if (string.IsNullOrWhiteSpace(text) || text.Length > 500_000) return;
+            var hash = text.GetHashCode();
+            if (hash == lastPhoneClipHash || hash == lastAutoSentHash) return;
+            lastAutoSentHash = hash;
+            core.Outbox.AddAutoText(text);
+            status.Text = "📋 Clipboard synced to phone";
+        }
+        catch (COMException) { }
+    }
+
+    public void EnqueuePaths(string[] paths, bool showWindowIfOffline = true)
+    {
+        int files = 0, folders = 0;
+        foreach (var p in paths)
+        {
+            if (Directory.Exists(p))
+            {
+                if (Path.GetFullPath(p).TrimEnd('\\').Equals(Path.GetFullPath(core.Received).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) continue;
+                int added = core.Outbox.AddFolder(p);
+                files += added;
+                if (added > 0) folders++;
+            }
+            else if (File.Exists(p))
+            {
+                if (Path.GetDirectoryName(p)?.Equals(core.Received, StringComparison.OrdinalIgnoreCase) == true) continue;
+                core.Outbox.AddFile(p);
+                files++;
+            }
+        }
+        if (files == 0) return;
+        bool online = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(15);
+        var msg = folders > 0 ? $"Queued {files} files from {folders} folder(s)" : $"Queued {files} file(s)";
+        status.Text = online ? $"✔ {msg} → sending" : $"✔ {msg} — open QR Drop on phone";
+        tray.ShowBalloonTip(2500, "QR Drop", status.Text, Forms.ToolTipIcon.None);
+        if (showWindowIfOffline && !online) ShowQr();
+    }
+
+    void ChooseFolder()
+    {
+        using var dialog = new Forms.FolderBrowserDialog { Description = "Choose a folder to send to your phone", UseDescriptionForTitle = true };
+        if (dialog.ShowDialog() != Forms.DialogResult.OK) return;
+        int n = core.Outbox.AddFolder(dialog.SelectedPath);
+        status.Text = n > 0 ? $"✔ Added {n} files from {Path.GetFileName(dialog.SelectedPath)}" : "That folder is empty";
     }
 
     static void SetAutoStart(bool on)
@@ -235,8 +373,16 @@ public class MainWindow : Window
         try
         {
             if (Clipboard.ContainsFileDropList())
-                foreach (var f in Clipboard.GetFileDropList()) core.Outbox.AddFile(f);
-            else if (Clipboard.ContainsText()) core.Outbox.AddText(Clipboard.GetText());
+            {
+                var list = Clipboard.GetFileDropList().Cast<string>().ToArray();
+                EnqueuePaths(list, showWindowIfOffline: false);
+            }
+            else if (Clipboard.ContainsText())
+            {
+                var text = Clipboard.GetText();
+                lastAutoSentHash = text.GetHashCode();
+                core.Outbox.AddText(text);
+            }
             else status.Text = "Nothing copied on this laptop";
         }
         catch (COMException) { status.Text = "Clipboard is busy. Try again"; }
@@ -266,11 +412,19 @@ public class MainWindow : Window
     void Arrived(Item item)
     {
         if (item.Kind != "file")
+        {
+            lastPhoneClipHash = item.Text.GetHashCode();
+            suppressClipUntil = DateTime.UtcNow.AddMilliseconds(1000);
             status.Text = Copy(() => Clipboard.SetDataObject(item.Text, true))
                 ? (item.Kind == "link" ? "✔ Link copied. Press Ctrl+V" : "✔ Text copied. Press Ctrl+V")
                 : "Could not copy. Use the Copy button below";
-        else if (item.Location != null && Copy(() => Clipboard.SetDataObject(item.Location, true)))
-            status.Text = "✔ File location copied. Press Ctrl+V";
+        }
+        else if (item.Location != null)
+        {
+            lastPhoneClipHash = item.Location.GetHashCode();
+            suppressClipUntil = DateTime.UtcNow.AddMilliseconds(1000);
+            status.Text = Copy(() => Clipboard.SetDataObject(item.Location, true)) ? "✔ File location copied. Press Ctrl+V" : "✔ File received";
+        }
         else status.Text = "✔ File received";
         tray.ShowBalloonTip(3000, "QR Drop", item.Kind == "file" ? item.Name + (item.Location != null ? " received, location copied" : " received") : "Copied from phone. Press Ctrl+V", Forms.ToolTipIcon.None);
     }

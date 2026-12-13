@@ -35,6 +35,7 @@ public static class Setup
                 ? new[] { Path.Combine(root, "shortcuts") }
                 : new[] { Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Environment.GetFolderPath(Environment.SpecialFolder.Programs) };
             foreach (var folder in folders) Shortcut(folder, exe);
+            if (!test) RegisterContextMenu(exe);
 
             bool allowed = test || AllowThroughFirewall(exe);
             Process.Start(new ProcessStartInfo(exe, test ? "--hidden --no-autostart" : "") { UseShellExecute = true });
@@ -48,15 +49,56 @@ public static class Setup
         }
     }
 
-    static void Shortcut(string folder, string exe)
+    static void Shortcut(string folder, string exe, string linkName = "QR Drop.lnk")
     {
         Directory.CreateDirectory(folder);
         dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-        var link = shell.CreateShortcut(Path.Combine(folder, "QR Drop.lnk"));
+        var link = shell.CreateShortcut(Path.Combine(folder, linkName));
         link.TargetPath = exe;
         link.WorkingDirectory = Path.GetDirectoryName(exe);
         link.Description = "QR Drop (Ctrl+Alt+Q)";
         link.Save();
+    }
+
+    public static void RegisterContextMenu(string exe, bool enable = true)
+    {
+        try
+        {
+            var sendTo = Environment.GetFolderPath(Environment.SpecialFolder.SendTo);
+            var sendToLink = Path.Combine(sendTo, "QR Drop (Phone).lnk");
+            if (enable)
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Classes\*\shell\QRDropSend"))
+                {
+                    k.SetValue("", "Send to phone (QR Drop)");
+                    k.SetValue("Icon", $"\"{exe}\",0");
+                    k.SetValue("MultiSelectModel", "Player");
+                    using var cmd = k.CreateSubKey("command");
+                    cmd.SetValue("", $"\"{exe}\" --send \"%1\"");
+                }
+                using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Classes\Directory\shell\QRDropSend"))
+                {
+                    k.SetValue("", "Send folder to phone (QR Drop)");
+                    k.SetValue("Icon", $"\"{exe}\",0");
+                    using var cmd = k.CreateSubKey("command");
+                    cmd.SetValue("", $"\"{exe}\" --send \"%1\"");
+                }
+                Shortcut(sendTo, exe, "QR Drop (Phone).lnk");
+            }
+            else
+            {
+                Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\*\shell\QRDropSend", false);
+                Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\Directory\shell\QRDropSend", false);
+                if (File.Exists(sendToLink)) File.Delete(sendToLink);
+            }
+        }
+        catch { }
+    }
+
+    public static bool IsContextMenuEnabled()
+    {
+        using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Classes\*\shell\QRDropSend");
+        return k != null;
     }
 
     static bool AllowThroughFirewall(string exe)

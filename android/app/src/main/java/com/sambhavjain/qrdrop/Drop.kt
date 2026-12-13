@@ -43,7 +43,7 @@ data class Laptop(val hosts: List<String>, val port: Int, val token: String, val
 }
 
 /** Something waiting to be sent: either text or a file uri. */
-data class Out(val label: String, val text: String? = null, val uri: Uri? = null, val size: Long = -1, val ttl: Long = 0, val loc: String? = null)
+data class Out(val label: String, val text: String? = null, val uri: Uri? = null, val size: Long = -1, val ttl: Long = 0, val loc: String? = null, val rel: String? = null)
 
 class SessionOver : Exception()
 
@@ -110,9 +110,13 @@ object Net {
             if (code == 401) throw SessionOver()
             if (code == 404) return null
             if (code != 200) throw java.io.IOException("laptop refused ($code)")
+            val rawPath = name.replace('\\', '/')
+            val fileName = rawPath.substringAfterLast('/')
+            val subDir = if ('/' in rawPath) rawPath.substringBeforeLast('/').split('/').filter { it.isNotBlank() && it != "." && it != ".." }.joinToString("/") else ""
+            val relFolder = if (subDir.isEmpty()) "Download/QRDrop" else "Download/QRDrop/$subDir"
             val values = android.content.ContentValues().apply {
-                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name.substringAfterLast('/').substringAfterLast('\\'))
-                put(android.provider.MediaStore.Downloads.RELATIVE_PATH, "Download/QRDrop")
+                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(android.provider.MediaStore.Downloads.RELATIVE_PATH, relFolder)
                 put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
             }
             val resolver = context.contentResolver
@@ -145,7 +149,8 @@ object Net {
     }
 
     fun send(context: Context, l: Laptop, host: String, out: Out, progress: (Long) -> Unit) {
-        val path = if (out.text != null) "/text?ttl=${out.ttl}" else "/upload?ttl=${out.ttl}&name=${Uri.encode(out.label)}" + (out.loc?.let { "&loc=$it" } ?: "")
+        val path = if (out.text != null) "/text?ttl=${out.ttl}" else "/upload?ttl=${out.ttl}&name=${Uri.encode(out.label)}" +
+            (out.rel?.let { "&rel=${Uri.encode(it)}" } ?: "") + (out.loc?.let { "&loc=$it" } ?: "")
         val c = open(l, host, path)
         try {
             c.requestMethod = "POST"
@@ -255,6 +260,48 @@ object Drop {
         // some providers report a wrong size; use the real length when it is known
         runCatching { c.contentResolver.openAssetFileDescriptor(uri, "r")?.use { if (it.length >= 0) size = it.length else size = -1L } }
         return Out(name, uri = uri, size = size, ttl = ttl)
+    }
+
+    fun folderOut(c: Context, treeUri: Uri, ttl: Long = 0): List<Out> {
+        val resolver = c.contentResolver
+        val rootId = android.provider.DocumentsContract.getTreeDocumentId(treeUri)
+        val rootDocUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, rootId)
+        var rootName = rootId.substringAfterLast(':').substringAfterLast('/').ifBlank { "Folder" }
+        runCatching {
+            resolver.query(rootDocUri, arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst() && !it.getString(0).isNullOrBlank()) rootName = it.getString(0)
+            }
+        }
+        val out = mutableListOf<Out>()
+        val cols = arrayOf(
+            android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE,
+            android.provider.DocumentsContract.Document.COLUMN_SIZE
+        )
+        fun walk(dirId: String, prefix: String) {
+            if (out.size >= 2000) return
+            val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirId)
+            runCatching {
+                resolver.query(childrenUri, cols, null, null, null)?.use { cur ->
+                    while (cur.moveToNext() && out.size < 2000) {
+                        val id = cur.getString(0) ?: continue
+                        val name = cur.getString(1) ?: "file"
+                        val mime = cur.getString(2) ?: ""
+                        val size = if (cur.isNull(3)) -1L else cur.getLong(3)
+                        val rel = "$prefix/$name"
+                        if (mime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
+                            walk(id, rel)
+                        } else {
+                            val docUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
+                            out += Out(rel, uri = docUri, size = size, ttl = ttl, rel = rel)
+                        }
+                    }
+                }
+            }
+        }
+        walk(rootId, rootName)
+        return out
     }
 
     fun send(c: Context, items: List<Out>) {
