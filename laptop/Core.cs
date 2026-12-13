@@ -307,8 +307,6 @@ public class Core
             .Select(a => a.ToString()).Distinct().ToList();
 
     public const string WebBase = "https://sambhav2405.github.io/qr-drop/";
-    static readonly ConcurrentDictionary<string, string> shortCache = new();
-    static readonly System.Net.Http.HttpClient shortHttp = new() { Timeout = TimeSpan.FromSeconds(6) };
 
     public string QrText()
     {
@@ -319,30 +317,6 @@ public class Core
 
     public string WebShareUrl() =>
         $"{WebBase}#f={fingerprint}&r={RelaySecret}&n={Uri.EscapeDataString(Environment.MachineName)}";
-
-    public static async Task<string> ShortenUrlAsync(string longUrl)
-    {
-        if (string.IsNullOrWhiteSpace(longUrl)) return "";
-        if (shortCache.TryGetValue(longUrl, out var cached)) return cached;
-        foreach (var api in new[]
-        {
-            $"https://tinyurl.com/api-create.php?url={Uri.EscapeDataString(longUrl)}",
-            $"https://clck.ru/--?url={Uri.EscapeDataString(longUrl)}"
-        })
-        {
-            try
-            {
-                var res = (await shortHttp.GetStringAsync(api)).Trim();
-                if (res.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-                {
-                    shortCache[longUrl] = res;
-                    return res;
-                }
-            }
-            catch { }
-        }
-        return longUrl;
-    }
 
     public static List<string> SafeRelParts(string rel, string fallbackName)
     {

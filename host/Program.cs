@@ -44,14 +44,12 @@ public static class Program
         var localUi = $"http://127.0.0.1:{WebHost.WebPort}/";
         var lanUi = web.LocalLanUrl();
         var longWeb = core.QrText();
-        var shortWeb = Core.ShortenUrlAsync(longWeb).GetAwaiter().GetResult();
 
         Console.WriteLine("=========================================");
         Console.WriteLine("  QR Drop is running!");
         Console.WriteLine($"  Local UI  : {localUi}");
         Console.WriteLine($"  Wi-Fi Web : {lanUi}");
-        Console.WriteLine($"  Short Link: {shortWeb}");
-        Console.WriteLine($"  Long Link : {longWeb}");
+        Console.WriteLine($"  Web Link  : {longWeb}");
         Console.WriteLine($"  Received  : {core.Received}");
         Console.WriteLine("  Press Ctrl+C to quit.");
         Console.WriteLine("=========================================");

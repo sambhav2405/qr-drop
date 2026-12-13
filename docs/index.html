@@ -72,6 +72,17 @@ textarea:focus{border-color:var(--teal)}
 .itemmeta{font-size:11.5px;color:var(--mute)}
 .empty{text-align:center;padding:28px 14px;color:var(--mute);font-weight:600}
 .downloads{background:var(--card);border-radius:22px;padding:14px 18px;box-shadow:var(--shadow);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:13px}
+.modal-bg{position:fixed;inset:0;background:rgba(43,25,20,.45);backdrop-filter:blur(6px);display:none;place-items:center;padding:18px;z-index:100}
+.modal-bg.open{display:grid}
+.modal{background:var(--card);border-radius:26px;padding:22px;max-width:520px;width:100%;box-shadow:0 24px 60px rgba(0,0,0,.35);display:flex;flex-direction:column;gap:12px}
+.dl-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+@media(max-width:520px){.dl-grid{grid-template-columns:1fr}}
+.dl-card{background:var(--back);border-radius:18px;padding:12px 14px;text-decoration:none;color:var(--ink);display:flex;flex-direction:column;gap:3px;border:1.5px solid transparent;transition:transform .12s,border-color .15s;cursor:pointer;text-align:left;font:inherit}
+.dl-card:hover{transform:translateY(-2px);border-color:var(--teal)}
+.dl-card.rec{background:var(--mint);border-color:var(--teal)}
+.dl-card b{font-size:14px;display:flex;align-items:center;justify-content:space-between;gap:6px}
+.dl-card small{font-size:11.5px;color:var(--mute)}
+.rec-tag{font-size:10px;font-weight:900;padding:2px 7px;border-radius:99px;background:var(--teal);color:#fff}
 </style>
 </head>
 <body>
@@ -85,7 +96,8 @@ textarea:focus{border-color:var(--teal)}
       </div>
     </div>
     <div class="row">
-      <button class="btn sun sm" id="btnInstallPwa" style="display:none">📲 Install App</button>
+      <button class="btn coral sm" id="btnOpenDl">⬇ Download Application</button>
+      <button class="btn sun sm" id="btnInstallPwa" style="display:none">📲 Install PWA</button>
       <div id="connBadge" class="badge"><span class="dot"></span><span id="connText">Not linked yet</span></div>
       <button class="btn soft sm" id="btnForget" style="display:none" title="Disconnect saved device">✕</button>
     </div>
@@ -111,14 +123,10 @@ textarea:focus{border-color:var(--teal)}
           <button class="btn teal sm" id="btnJoinLink">Connect</button>
         </div>
         <div id="shareLinksArea" style="display:none;flex-direction:column;gap:6px">
+          <div style="font-size:11px;font-weight:800;color:var(--mute);margin-top:4px">SHARE WEB LINK</div>
           <div class="linkrow">
-            <input id="longUrlOut" readonly aria-label="Long share link">
-            <button class="btn sun sm" id="btnCopyLong">Copy Long</button>
-          </div>
-          <div class="linkrow">
-            <input id="shortUrlOut" readonly placeholder="Short link generating…" aria-label="Short share link">
-            <button class="btn mint sm" id="btnMakeShort">Shorten</button>
-            <button class="btn peach sm" id="btnCopyShort">Copy Short</button>
+            <input id="longUrlOut" readonly aria-label="Web share link">
+            <button class="btn sun sm" id="btnCopyLong">Copy Link</button>
           </div>
         </div>
       </div>
@@ -158,12 +166,52 @@ textarea:focus{border-color:var(--teal)}
   </div>
 
   <div class="downloads">
-    <b>Get Native QR Drop Apps:</b>
+    <b>Download QR Drop Application:</b>
     <div class="row">
+      <button class="btn teal sm" id="btnOpenDlBottom">⬇ Choose Your Device</button>
       <a class="btn coral sm" href="https://github.com/sambhav2405/qr-drop/releases/latest/download/QRDrop.apk">Android APK</a>
       <a class="btn sun sm" href="https://github.com/sambhav2405/qr-drop/releases/latest/download/QRDrop-Setup.exe">Windows EXE</a>
-      <a class="btn mint sm" href="https://github.com/sambhav2405/qr-drop/releases/latest">MacBook &amp; Linux</a>
-      <a class="btn soft sm" href="https://sambhav2405.github.io/apps/">All 6 Apps (Pitara)</a>
+      <a class="btn mint sm" href="https://github.com/sambhav2405/qr-drop/releases/latest/download/QRDrop-macOS-arm64.tar.gz">Mac (M1–M4)</a>
+      <a class="btn peach sm" href="https://github.com/sambhav2405/qr-drop/releases/latest/download/QRDrop-Linux-x64.tar.gz">Linux x64</a>
+      <a class="btn soft sm" href="https://sambhav2405.github.io/apps/">All 6 Apps</a>
+    </div>
+  </div>
+</div>
+
+<div id="dlModal" class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="dlTitle">
+  <div class="modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+      <div>
+        <h2 id="dlTitle" style="font-size:19px;font-weight:900">Download QR Drop Application</h2>
+        <p style="font-size:12px;color:var(--mute)">Pick your device — free direct download, no sign-in needed.</p>
+      </div>
+      <button class="btn soft sm" id="btnCloseDl">✕</button>
+    </div>
+    <div class="dl-grid" id="dlCards">
+      <a class="dl-card" data-os="android" href="https://github.com/sambhav2405/qr-drop/releases/latest/download/QRDrop.apk">
+        <b><span>🤖 Android App</span></b>
+        <small>Direct APK • Camera QR, 4x2 Widget &amp; USB</small>
+      </a>
+      <a class="dl-card" data-os="windows" href="https://github.com/sambhav2405/qr-drop/releases/latest/download/QRDrop-Setup.exe">
+        <b><span>🪟 Windows App</span></b>
+        <small>Setup EXE • Tray, Ctrl+Alt+Q &amp; Right-click</small>
+      </a>
+      <a class="dl-card" data-os="mac" href="https://github.com/sambhav2405/qr-drop/releases/latest/download/QRDrop-macOS-arm64.tar.gz">
+        <b><span>🍎 MacBook (M1–M4)</span></b>
+        <small>Apple Silicon single binary (.tar.gz)</small>
+      </a>
+      <a class="dl-card" data-os="macintel" href="https://github.com/sambhav2405/qr-drop/releases/latest/download/QRDrop-macOS-x64.tar.gz">
+        <b><span>🍎 MacBook (Intel)</span></b>
+        <small>Intel x64 macOS single binary (.tar.gz)</small>
+      </a>
+      <a class="dl-card" data-os="linux" href="https://github.com/sambhav2405/qr-drop/releases/latest/download/QRDrop-Linux-x64.tar.gz">
+        <b><span>🐧 Linux (x64)</span></b>
+        <small>Ubuntu / Fedora / Arch single binary</small>
+      </a>
+      <button type="button" class="dl-card" data-os="pwa" id="dlPwaBtn">
+        <b><span>📲 Web App (PWA)</span></b>
+        <small>Install right in Chrome / Safari / iPhone</small>
+      </button>
     </div>
   </div>
 </div>
@@ -275,28 +323,6 @@ textarea:focus{border-color:var(--teal)}
     } catch { wrap.style.display = "none"; }
   }
 
-  async function makeShortUrl(longUrl) {
-    $("shortUrlOut").value = "Generating short link…";
-    if (IS_LOCAL_HOST) {
-      try {
-        const lr = await fetch(`/api/shorten?url=${encodeURIComponent(longUrl)}`);
-        if (lr.ok) {
-          const s = (await lr.text()).trim();
-          if (s.startsWith("http")) { $("shortUrlOut").value = s; return s; }
-        }
-      } catch {}
-    }
-    try {
-      const res = await fetch(`https://clck.ru/--?url=${encodeURIComponent(longUrl)}`);
-      if (res.ok) {
-        const s = (await res.text()).trim();
-        if (s.startsWith("http")) { $("shortUrlOut").value = s; return s; }
-      }
-    } catch {}
-    $("shortUrlOut").value = longUrl;
-    return longUrl;
-  }
-
   function applySession(fp, relay, name, role, persist = true) {
     state.fp = fp;
     state.relay = relay;
@@ -311,11 +337,10 @@ textarea:focus{border-color:var(--teal)}
     $("shareLinksArea").style.display = "flex";
     $("btnCopyRoomQr").style.display = "inline-flex";
     renderQr(longUrl);
-    if (role === "host") makeShortUrl(longUrl);
     if (persist && role === "client") {
       try { localStorage.setItem("qrdrop_saved_v1", JSON.stringify({ fp, relay, name: state.name })); } catch {}
     }
-    toast(role === "host" ? "✔ Web Room ready — share QR or Short Link!" : `✔ Linked to ${state.name}`);
+    toast(role === "host" ? "✔ Web Room ready — share QR or Web Link!" : `✔ Linked to ${state.name}`);
     startPolling();
   }
 
@@ -353,10 +378,37 @@ textarea:focus{border-color:var(--teal)}
     applySession(parsed.fp, parsed.relay, parsed.name, "client");
   };
 
-  $("btnMakeShort").onclick = () => { if ($("longUrlOut").value) makeShortUrl($("longUrlOut").value); };
-  $("btnCopyLong").onclick = async () => { await navigator.clipboard.writeText($("longUrlOut").value); toast("✔ Long link copied"); };
-  $("btnCopyShort").onclick = async () => { await navigator.clipboard.writeText($("shortUrlOut").value); toast("✔ Short link copied"); };
-  $("btnCopyRoomQr").onclick = async () => { await navigator.clipboard.writeText($("shortUrlOut").value.startsWith("http") ? $("shortUrlOut").value : $("longUrlOut").value); toast("✔ Share link copied"); };
+  $("btnCopyLong").onclick = async () => { await navigator.clipboard.writeText($("longUrlOut").value); toast("✔ Link copied"); };
+  $("btnCopyRoomQr").onclick = async () => { await navigator.clipboard.writeText($("longUrlOut").value); toast("✔ Share link copied"); };
+
+  function detectOs() {
+    const ua = navigator.userAgent.toLowerCase();
+    if (/android/.test(ua)) return "android";
+    if (/iphone|ipad|ipod/.test(ua)) return "pwa";
+    if (/windows/.test(ua)) return "windows";
+    if (/macintosh|mac os/.test(ua)) return "mac";
+    if (/linux/.test(ua)) return "linux";
+    return "pwa";
+  }
+  function openDlModal() {
+    const rec = detectOs();
+    document.querySelectorAll("#dlCards .dl-card").forEach(el => {
+      el.classList.toggle("rec", el.dataset.os === rec);
+      const oldTag = el.querySelector(".rec-tag");
+      if (oldTag) oldTag.remove();
+      if (el.dataset.os === rec) {
+        const tag = document.createElement("span");
+        tag.className = "rec-tag"; tag.textContent = "Your Device";
+        el.querySelector("b").appendChild(tag);
+      }
+    });
+    $("dlModal").classList.add("open");
+  }
+  $("btnOpenDl").onclick = openDlModal;
+  $("btnOpenDlBottom").onclick = openDlModal;
+  $("btnCloseDl").onclick = () => $("dlModal").classList.remove("open");
+  $("dlModal").onclick = e => { if (e.target === $("dlModal")) $("dlModal").classList.remove("open"); };
+  $("dlPwaBtn").onclick = () => { $("dlModal").classList.remove("open"); $("btnInstallPwa").click(); };
 
   async function sendPayload(kind, name, bytes) {
     if (IS_LOCAL_HOST) {
@@ -519,6 +571,8 @@ textarea:focus{border-color:var(--teal)}
       return;
     }
     if (isIos) toast("iPhone/iPad: Tap Share (↑) at bottom → 'Add to Home Screen'");
+    else if (isStandalone) toast("✔ Already running as installed PWA!");
+    else toast("Use browser menu (⋮) → 'Install QR Drop' / 'Add to Home Screen'");
   };
 
   // Auto-connect if launched via QR / Share URL, or restore last saved laptop in PWA

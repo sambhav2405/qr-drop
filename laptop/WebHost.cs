@@ -138,13 +138,6 @@ public sealed class WebHost : IDisposable
                 if (method == "OPTIONS") { WriteReply(stream, 204, "text/plain", Array.Empty<byte>()); return; }
                 if (method == "GET" && (path == "/" || path == "/web")) { WriteReply(stream, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(HtmlPage())); return; }
                 if (method == "GET" && path == "/api/info") { HandleInfo(stream); return; }
-                if (method == "GET" && path == "/api/shorten")
-                {
-                    var u = query.GetValueOrDefault("url") ?? core.QrText();
-                    var sUrl = Core.ShortenUrlAsync(u).GetAwaiter().GetResult();
-                    WriteReply(stream, 200, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(sUrl));
-                    return;
-                }
                 if (method == "GET" && path == "/api/file") { HandleDownloadReceived(stream, query.GetValueOrDefault("id")); return; }
                 if (method == "GET" && path == "/api/out") { HandleDownloadOutbox(stream, query.GetValueOrDefault("id")); return; }
 
@@ -355,10 +348,8 @@ textarea{width:100%;min-height:80px;border:1.5px solid rgba(74,42,34,.12);border
       </div>
 
       <div class=""box"">
-        <b style=""font-size:11px;color:var(--mute)"">SHORT WEB LINK (iPhone / Anyone)</b>
-        <div class=""row""><input id=""shortUrl"" readonly placeholder=""Generating…""><button class=""pill mint"" id=""cpShort"">Copy</button></div>
-        <b style=""font-size:11px;color:var(--mute);margin-top:4px"">LONG WEB LINK</b>
-        <div class=""row""><input id=""longUrl"" readonly><button class=""pill sun"" id=""cpLong"">Copy</button></div>
+        <b style=""font-size:11px;color:var(--mute)"">LONG WEB LINK (iPhone / Browser / Google Lens)</b>
+        <div class=""row""><input id=""longUrl"" readonly><button class=""pill sun"" id=""cpLong"">Copy Link</button></div>
         <b style=""font-size:11px;color:var(--mute);margin-top:4px"">LOCAL WI-FI LINK (Big Files, No Internet)</b>
         <div class=""row""><input id=""localUrl"" readonly><button class=""pill teal"" id=""cpLocal"">Copy</button></div>
       </div>
@@ -407,7 +398,6 @@ async function load(){
       $(""qr"").innerHTML = d.qrSvg;
       $(""longUrl"").value = d.qrUrl;
       $(""localUrl"").value = d.localUrl;
-      fetch(""/api/shorten?url="" + encodeURIComponent(d.qrUrl)).then(x=>x.text()).then(s=>$(""shortUrl"").value=s).catch(()=>{});
     }
     const outEl = $(""outboxFeed"");
     outEl.innerHTML = d.outbox.map(o => `<div class=""item""><div class=""row"" style=""justify-content:space-between""><b>${(o.name||o.text||"""").slice(0,80).replace(/</g,""&lt;"")}</b><div class=""row""><span style=""font-size:11px;color:var(--mute)"">${o.delivered?""✔ sent"":""ready""}</span>${o.kind===""file""?`<a class=""pill teal"" href=""/api/out?id=${o.id}"">⬇ Save</a>`:""""}</div></div></div>`).join("""");
@@ -431,8 +421,7 @@ async function load(){
     }
   } catch {}
 }
-$(""cpShort"").onclick=async()=>{await navigator.clipboard.writeText($(""shortUrl"").value);say(""✔ Short link copied"")};
-$(""cpLong"").onclick=async()=>{await navigator.clipboard.writeText($(""longUrl"").value);say(""✔ Long link copied"")};
+$(""cpLong"").onclick=async()=>{await navigator.clipboard.writeText($(""longUrl"").value);say(""✔ Web link copied"")};
 $(""cpLocal"").onclick=async()=>{await navigator.clipboard.writeText($(""localUrl"").value);say(""✔ Local Wi-Fi link copied"")};
 $(""btnUsb"").onclick=async()=>{const r=await(await fetch(""/api/usb"",{method:""POST""})).json();say(r.usbConnected?""✔ USB tunnel ready"":""No USB Android phone found"");load()};
 $(""btnRelay"").onclick=async()=>{await fetch(""/api/toggle-relay"",{method:""POST""});load()};

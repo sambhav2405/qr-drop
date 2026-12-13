@@ -124,8 +124,7 @@ public class MainWindow : Window
 
     CheckBox relayCheck;
     Button relayQuickBtn;
-    TextBlock shortLinkText;
-    string currentShortUrl = "";
+    TextBlock longLinkText;
     StackPanel pairTab, settingsTab;
     Button pairTabBtn, settingsTabBtn;
 
@@ -222,40 +221,28 @@ public class MainWindow : Window
         modeBox.Children.Add(modeRow);
         pairTab.Children.Add(SoftSection(modeBox, Back, 16, 10));
 
-        // Web Share Link Card (Short Link, Long Link & Local Wi-Fi URL for iPhone / Browser / Google Lens)
+        // Web Share Link Card (Long Web Link & Local Wi-Fi URL for iPhone / Browser / Google Lens)
         var webBox = new StackPanel();
         var webHead = new DockPanel();
-        var openWebBtn = Pill("Open", Teal, Brushes.White, () =>
-        {
-            var u = !string.IsNullOrEmpty(currentShortUrl) ? currentShortUrl : core.QrText();
-            OpenLink(u);
-        });
+        var openWebBtn = Pill("Open", Teal, Brushes.White, () => OpenLink(core.QrText()));
         openWebBtn.Padding = new Thickness(0);
         DockPanel.SetDock(openWebBtn, Dock.Right);
         webHead.Children.Add(openWebBtn);
         webHead.Children.Add(Text("🌐 WEB / iPHONE SHARE LINK", 10, Mute, FontWeights.Black));
         webBox.Children.Add(webHead);
 
-        shortLinkText = Text("Generating short link…", 11.5, Teal, FontWeights.Bold);
-        shortLinkText.TextWrapping = TextWrapping.NoWrap;
-        shortLinkText.TextTrimming = TextTrimming.CharacterEllipsis;
-        shortLinkText.Cursor = Cursors.Hand;
-        shortLinkText.ToolTip = "Click to open in browser";
-        shortLinkText.MouseLeftButtonUp += (_, _) =>
-        {
-            if (currentShortUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)) OpenLink(currentShortUrl);
-        };
-        webBox.Children.Add(shortLinkText);
+        longLinkText = Text(core.QrText(), 11, Teal, FontWeights.SemiBold);
+        longLinkText.TextWrapping = TextWrapping.NoWrap;
+        longLinkText.TextTrimming = TextTrimming.CharacterEllipsis;
+        longLinkText.Cursor = Cursors.Hand;
+        longLinkText.ToolTip = "Click to open Web Share Link in browser";
+        longLinkText.MouseLeftButtonUp += (_, _) => OpenLink(core.QrText());
+        webBox.Children.Add(longLinkText);
 
         var linkBtnRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
-        linkBtnRow.Children.Add(Pill("Copy Short", Mint, Ink, () =>
+        linkBtnRow.Children.Add(Pill("Copy Link", Mint, Ink, () =>
         {
-            var u = string.IsNullOrEmpty(currentShortUrl) ? core.QrText() : currentShortUrl;
-            if (Copy(() => Clipboard.SetDataObject(u, true))) SetStatus("✔ Short web link copied");
-        }));
-        linkBtnRow.Children.Add(Pill("Copy Long", Sun, Ink, () =>
-        {
-            if (Copy(() => Clipboard.SetDataObject(core.QrText(), true))) SetStatus("✔ Long web link copied");
+            if (Copy(() => Clipboard.SetDataObject(core.QrText(), true))) SetStatus("✔ Web share link copied");
         }));
         linkBtnRow.Children.Add(Pill("Wi-Fi Web", Peach, Ink, () =>
         {
@@ -598,16 +585,7 @@ public class MainWindow : Window
         image.StreamSource = new MemoryStream(png);
         image.EndInit();
         qr.Source = image;
-        RefreshShortLinkAsync(data);
-    }
-
-    async void RefreshShortLinkAsync(string longUrl)
-    {
-        if (shortLinkText != null) shortLinkText.Text = "Shortening link…";
-        var s = await Core.ShortenUrlAsync(longUrl);
-        currentShortUrl = s;
-        if (shortLinkText != null)
-            shortLinkText.Text = s == longUrl ? longUrl : s;
+        if (longLinkText != null) longLinkText.Text = data;
     }
 
     void SaveQr()
