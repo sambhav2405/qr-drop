@@ -138,16 +138,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** The current clipboard as (text) or (file uri). Passwords marked sensitive are ignored. */
-    private fun readClip(): Pair<String?, Uri?>? {
-        val cm = getSystemService(ClipboardManager::class.java)
-        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return null
-        if (Build.VERSION.SDK_INT >= 33 && clip.description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true) return null
-        if (clip.itemCount == 0) return null
-        val item = clip.getItemAt(0)
-        item.uri?.takeIf { it.scheme == "content" }?.let { return null to it }
-        val text = item.text?.toString()
-        return if (text.isNullOrBlank()) null else text to null
-    }
+    private fun readClip(): Pair<String?, Uri?>? = Drop.readClipboard(this)
 
     private fun autoSend() {
         val waiting = Drop.pending.map { it.copy(ttl = ttl) }
@@ -803,7 +794,7 @@ class MainActivity : ComponentActivity() {
                             Clay(Card) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
-                                        Text("QR Drop v2.0", fontWeight = FontWeight.Bold)
+                                        Text("QR Drop v2.1", fontWeight = FontWeight.Bold)
                                         Text("Check GitHub releases for app updates", fontSize = 12.sp, color = Mute)
                                     }
                                     Pill("Check update", Peach, Ink) { Updater.check(this@MainActivity, "qr-drop", "QRDrop.apk", byHand = true) }

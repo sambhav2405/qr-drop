@@ -34,6 +34,9 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+        <activity android:name=".WidgetActionActivity" android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true" android:noHistory="true" android:taskAffinity="" />
         <service android:name=".SendService" android:exported="false" android:foregroundServiceType="dataSync" />
         <service android:name=".SyncService" android:exported="false" android:foregroundServiceType="dataSync" />
         <receiver android:name=".DropWidget" android:exported="true" android:label="QR Drop">

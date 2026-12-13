@@ -2,6 +2,8 @@ package com.sambhavjain.qrdrop
 
 import android.app.*
 import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -479,6 +481,17 @@ object Drop {
     fun setAuto(c: Context, v: Boolean) { autoClipState.value = v; prefs(c).edit().putBoolean("auto", v).apply(); runCatching { DropWidget.updateAll(c) } }
     fun lastAuto(c: Context) = prefs(c).getInt("lastAuto", 0)
     fun setLastAuto(c: Context, v: Int) = prefs(c).edit().putInt("lastAuto", v).apply()
+
+    fun readClipboard(c: Context): Pair<String?, Uri?>? {
+        val cm = c.getSystemService(ClipboardManager::class.java) ?: return null
+        val clip = runCatching { cm.primaryClip }.getOrNull() ?: return null
+        if (Build.VERSION.SDK_INT >= 33 && clip.description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true) return null
+        if (clip.itemCount == 0) return null
+        val item = clip.getItemAt(0)
+        item.uri?.takeIf { it.scheme == "content" }?.let { return null to it }
+        val text = item.text?.toString()
+        return if (text.isNullOrBlank()) null else text to null
+    }
 
     fun setCopyPath(c: Context, v: Boolean) { copyPathState.value = v; prefs(c).edit().putBoolean("copyPath", v).apply() }
     fun setBgReceive(c: Context, v: Boolean) { bgReceiveState.value = v; prefs(c).edit().putBoolean("bgReceive", v).apply(); runCatching { DropWidget.updateAll(c) } }
