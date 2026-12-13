@@ -191,6 +191,8 @@ public class Core
     public readonly Ledger Ledger;
     public readonly Session Session = new();
     public readonly Outbox Outbox = new();
+    public readonly TrustStore Trust;
+    public Func<string, string, bool> ApprovePair;
     public DateTime PhoneSeen;   // last time a phone asked for its things
     public readonly ConcurrentDictionary<string, Progress> Active = new();
     public event Action<Item> Arrived;
@@ -212,6 +214,7 @@ public class Core
         foreach (var d in new[] { Received, Data, Partial }) Directory.CreateDirectory(d);
         foreach (var old in Directory.GetFiles(Partial)) File.Delete(old); // our own half uploads
         Ledger = new Ledger(Data, Received);
+        Trust = new TrustStore(Data);
     }
 
     public void Start()
@@ -351,9 +354,12 @@ public class Core
                     if (head.Count > 60) return;
                 }
                 if (request.Length < 2) return;
+                var parts = request[1].Split('?', 2);
+                if (request[0] == "POST" && parts[0] == "/challenge") { Challenge(input, tls, head); return; }
+                if (request[0] == "POST" && parts[0] == "/reconnect") { Reconnect(input, tls, head); return; }
+
                 if (!Session.Check(head.GetValueOrDefault("x-token"))) { Reply(tls, 401, "{\"error\":\"session\"}"); return; }
 
-                var parts = request[1].Split('?', 2);
                 var query = (parts.Length > 1 ? parts[1] : "").Split('&', StringSplitOptions.RemoveEmptyEntries)
                     .Select(p => p.Split('=', 2)).Where(p => p.Length == 2)
                     .GroupBy(p => p[0]).ToDictionary(g => g.Key, g => Uri.UnescapeDataString(g.First()[1].Replace('+', ' ')));
@@ -363,6 +369,7 @@ public class Core
                 if (request[0] == "GET" && parts[0] == "/inbox") Inbox(tls, query.GetValueOrDefault("after"));
                 else if (request[0] == "GET" && parts[0] == "/file") SendFile(tls, query.GetValueOrDefault("id"));
                 else if (request[0] == "GET" && parts[0] == "/hello") { Connected?.Invoke(); Reply(tls, 200, "{\"ok\":true}"); }
+                else if (request[0] == "POST" && parts[0] == "/pair") Pair(input, tls, head);
                 else if (request[0] == "POST" && parts[0] == "/text") Text(input, tls, head, ttl);
                 else if (request[0] == "POST" && parts[0] == "/upload") Upload(input, tls, head, query.GetValueOrDefault("name"), query.GetValueOrDefault("rel"), ttl, query.GetValueOrDefault("loc"));
                 else Reply(tls, 404, "{\"error\":\"path\"}");
@@ -395,6 +402,68 @@ public class Core
         Outbox.Delivered(item);
     }
 
+    static JsonDocument ReadJson(Stream input, Dictionary<string, string> head, int maxBytes = 8192)
+    {
+        var body = new MemoryStream();
+        CopyBody(input, head, body, _ => { if (body.Length > maxBytes) throw new IOException("body too big"); });
+        return JsonDocument.Parse(body.ToArray());
+    }
+
+    static string JsonStr(JsonElement root, string prop) =>
+        root.TryGetProperty(prop, out var el) && el.ValueKind == JsonValueKind.String ? el.GetString() : "";
+
+    void Pair(Stream input, Stream output, Dictionary<string, string> head)
+    {
+        try
+        {
+            using var doc = ReadJson(input, head);
+            var id = JsonStr(doc.RootElement, "id");
+            var name = JsonStr(doc.RootElement, "name");
+            var keyB64 = JsonStr(doc.RootElement, "key").Replace('-', '+').Replace('_', '/');
+            while (keyB64.Length % 4 != 0) keyB64 += '=';
+            var rawKey = Convert.FromBase64String(keyB64);
+            if (id.Length < 8 || id.Length > 64 || rawKey.Length != 32) { Reply(output, 400, "{\"error\":\"bad pair\"}"); return; }
+            if (ApprovePair != null && !ApprovePair(id, name)) { Reply(output, 403, "{\"error\":\"declined\"}"); return; }
+            Trust.AddOrUpdate(id, name, rawKey);
+            Reply(output, 200, "{\"ok\":true}");
+        }
+        catch (Exception e) when (e is JsonException or FormatException or ArgumentException)
+        {
+            Reply(output, 400, "{\"error\":\"bad pair\"}");
+        }
+    }
+
+    void Challenge(Stream input, Stream output, Dictionary<string, string> head)
+    {
+        try
+        {
+            using var doc = ReadJson(input, head);
+            var id = JsonStr(doc.RootElement, "id");
+            var nonce = Trust.IssueChallenge(id);
+            if (nonce == null) { Reply(output, 403, "{\"error\":\"untrusted\"}"); return; }
+            Reply(output, 200, JsonSerializer.Serialize(new { nonce }));
+        }
+        catch (JsonException) { Reply(output, 400, "{\"error\":\"bad\"}"); }
+    }
+
+    void Reconnect(Stream input, Stream output, Dictionary<string, string> head)
+    {
+        try
+        {
+            using var doc = ReadJson(input, head);
+            var id = JsonStr(doc.RootElement, "id");
+            var nonce = JsonStr(doc.RootElement, "nonce");
+            var sig = JsonStr(doc.RootElement, "sig");
+            var dev = Trust.VerifyAndConsume(id, nonce, sig, fingerprint);
+            if (dev == null) { Reply(output, 403, "{\"error\":\"untrusted\"}"); return; }
+            var token = Session.Get();
+            PhoneSeen = DateTime.UtcNow;
+            Connected?.Invoke();
+            Reply(output, 200, JsonSerializer.Serialize(new { token, name = Environment.MachineName, hosts = LocalIps(), port = Port }));
+        }
+        catch (JsonException) { Reply(output, 400, "{\"error\":\"bad\"}"); }
+    }
+
     void Text(Stream input, Stream output, Dictionary<string, string> head, long ttl)
     {
         var body = new MemoryStream();
@@ -420,49 +489,7 @@ public class Core
         {
             using (var file = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 17))
                 CopyBody(input, head, file, n => { progress.Done += n; Session.Touch(); });
-            string final;
-            string displayRel;
-            lock (nameGate)
-            {
-                if (relParts.Count > 1)
-                {
-                    var bKey = $"{locationBatch ?? ""}:{relParts[0]}";
-                    if (!batchFolders.TryGetValue(bKey, out var rootFolder))
-                    {
-                        rootFolder = relParts[0];
-                        for (int n = 1; Directory.Exists(Path.Combine(Received, rootFolder)) || File.Exists(Path.Combine(Received, rootFolder)); n++)
-                            rootFolder = $"{relParts[0]} ({n})";
-                        if (batchFolders.Count > 200) batchFolders.Clear();
-                        batchFolders[bKey] = rootFolder;
-                    }
-                    relParts[0] = rootFolder;
-                    displayRel = string.Join("/", relParts);
-                    var dir = Path.Combine(new[] { Received }.Concat(relParts.Take(relParts.Count - 1)).ToArray());
-                    Directory.CreateDirectory(dir);
-                    final = Path.Combine(dir, name);
-                    for (int n = 1; File.Exists(final) || Directory.Exists(final); n++)
-                        final = Path.Combine(dir, $"{Path.GetFileNameWithoutExtension(name)} ({n}){Path.GetExtension(name)}");
-                    displayRel = Path.GetRelativePath(Received, final).Replace('\\', '/');
-                }
-                else
-                {
-                    final = Path.Combine(Received, name);
-                    for (int n = 1; File.Exists(final) || Directory.Exists(final); n++)
-                        final = Path.Combine(Received, $"{Path.GetFileNameWithoutExtension(name)} ({n}){Path.GetExtension(name)}");
-                    displayRel = Path.GetFileName(final);
-                }
-                File.Move(part, final);
-            }
-            // mark as downloaded, so Windows warns before running it
-            try { File.WriteAllText(final + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n"); } catch (IOException) { }
-            var item = Ledger.AddFile(final, ttl, displayRel);
-            if (!string.IsNullOrEmpty(locationBatch))
-                lock (nameGate) // several files sent together: copy all their locations
-                {
-                    if (batch != locationBatch) { batch = locationBatch; batchPaths.Clear(); }
-                    batchPaths.Add(final);
-                    item.Location = string.Join("\r\n", batchPaths);
-                }
+            var item = CommitReceivedFile(part, relParts, ttl, locationBatch);
             Arrived?.Invoke(item);
             Reply(output, 200, "{\"ok\":true}");
         }
@@ -471,5 +498,53 @@ public class Core
             Active.TryRemove(id, out _);
             if (File.Exists(part)) File.Delete(part);
         }
+    }
+
+    public Item CommitReceivedFile(string partFile, List<string> relParts, long ttl = 0, string locationBatch = null)
+    {
+        var name = relParts[^1];
+        string final;
+        string displayRel;
+        lock (nameGate)
+        {
+            if (relParts.Count > 1)
+            {
+                var bKey = $"{locationBatch ?? ""}:{relParts[0]}";
+                if (!batchFolders.TryGetValue(bKey, out var rootFolder))
+                {
+                    rootFolder = relParts[0];
+                    for (int n = 1; Directory.Exists(Path.Combine(Received, rootFolder)) || File.Exists(Path.Combine(Received, rootFolder)); n++)
+                        rootFolder = $"{relParts[0]} ({n})";
+                    if (batchFolders.Count > 200) batchFolders.Clear();
+                    batchFolders[bKey] = rootFolder;
+                }
+                relParts[0] = rootFolder;
+                var dir = Path.Combine(new[] { Received }.Concat(relParts.Take(relParts.Count - 1)).ToArray());
+                Directory.CreateDirectory(dir);
+                final = Path.Combine(dir, name);
+                for (int n = 1; File.Exists(final) || Directory.Exists(final); n++)
+                    final = Path.Combine(dir, $"{Path.GetFileNameWithoutExtension(name)} ({n}){Path.GetExtension(name)}");
+                displayRel = Path.GetRelativePath(Received, final).Replace('\\', '/');
+            }
+            else
+            {
+                final = Path.Combine(Received, name);
+                for (int n = 1; File.Exists(final) || Directory.Exists(final); n++)
+                    final = Path.Combine(Received, $"{Path.GetFileNameWithoutExtension(name)} ({n}){Path.GetExtension(name)}");
+                displayRel = Path.GetFileName(final);
+            }
+            File.Move(partFile, final);
+        }
+        // mark as downloaded, so Windows warns before running it
+        try { File.WriteAllText(final + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n"); } catch (IOException) { }
+        var item = Ledger.AddFile(final, ttl, displayRel);
+        if (!string.IsNullOrEmpty(locationBatch))
+            lock (nameGate) // several files sent together: copy all their locations
+            {
+                if (batch != locationBatch) { batch = locationBatch; batchPaths.Clear(); }
+                batchPaths.Add(final);
+                item.Location = string.Join("\r\n", batchPaths);
+            }
+        return item;
     }
 }

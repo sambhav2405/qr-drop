@@ -10,8 +10,8 @@ android {
         applicationId = "com.sambhavjain.qrdrop"
         minSdk = 29
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "1.6"
     }
     buildTypes {
         release {
@@ -36,4 +36,6 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     implementation("com.google.zxing:core:3.5.3") // reads a QR from a saved picture
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

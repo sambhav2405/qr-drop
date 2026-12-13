@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
     private var ttl by mutableLongStateOf(0L)
     private var confirm by mutableStateOf<Laptop?>(null)
     private var clipWanted = false
+    @Volatile private var autoReconnecting = false
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         if (hasWindowFocus() && Drop.autoClipState.value && Drop.laptop != null) {
             readClip()?.let { (text, _) -> if (text != null) Drop.remember(this, text) }
@@ -74,7 +75,28 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         Inbox.start(this)
+        SyncService.sync(this)
         runCatching { getSystemService(ClipboardManager::class.java).addPrimaryClipChangedListener(clipListener) }
+        if (Drop.laptop == null && Drop.autoReconnectState.value && Drop.trusted.isNotEmpty() && !autoReconnecting) {
+            autoReconnecting = true
+            val first = Drop.trusted.first()
+            Thread {
+                try {
+                    val refreshed = Net.reconnect(first, Drop.deviceId(this))
+                    runOnUiThread {
+                        if (Drop.laptop == null) {
+                            Drop.connect(this, refreshed)
+                            Drop.status = "✔ Reconnected to ${refreshed.name}"
+                        }
+                    }
+                } catch (_: TrustRevoked) {
+                    runOnUiThread { Drop.removeTrusted(this, first.fingerprint) }
+                } catch (_: Exception) {
+                } finally {
+                    autoReconnecting = false
+                }
+            }.start()
+        }
     }
 
     override fun onStop() {
@@ -177,6 +199,54 @@ class MainActivity : ComponentActivity() {
         }.start()
     }
 
+    private fun trustLaptop(l: Laptop) {
+        Drop.status = "Check ${l.name} screen & tap Yes…"
+        Thread {
+            try {
+                val host = Net.reach(l)
+                val key = Net.newPairKey()
+                Net.pair(l, host, Drop.deviceId(this), Drop.deviceName(), key)
+                runOnUiThread {
+                    Drop.saveTrusted(this, l, key)
+                    Drop.status = "✔ ${l.name} saved as trusted (quick reconnect ready)"
+                }
+            } catch (_: TrustRevoked) {
+                runOnUiThread { Drop.status = "${l.name} declined quick reconnect" }
+            } catch (_: SessionOver) {
+                runOnUiThread {
+                    Drop.connect(this, null)
+                    Drop.status = "Code expired. Scan QR again"
+                }
+            } catch (e: Exception) {
+                runOnUiThread { Drop.status = "Could not trust laptop: ${e.message ?: e.javaClass.simpleName}" }
+            }
+        }.start()
+    }
+
+    private fun reconnectTrusted(t: TrustedLaptop, scanSubnet: Boolean = false) {
+        Drop.status = if (scanSubnet) "Searching Wi-Fi for ${t.name}…" else "Reconnecting to ${t.name}…"
+        Thread {
+            try {
+                val refreshed = Net.reconnect(t, Drop.deviceId(this), allowSubnetScan = scanSubnet, context = this)
+                runOnUiThread {
+                    Drop.connect(this, refreshed)
+                    Drop.status = "✔ Reconnected to ${refreshed.name}"
+                    clipWanted = true
+                    if (hasWindowFocus()) { clipWanted = false; autoSend() }
+                }
+            } catch (_: TrustRevoked) {
+                runOnUiThread {
+                    Drop.removeTrusted(this, t.fingerprint)
+                    Drop.status = "${t.name} removed trust — scan QR again"
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Drop.status = if (scanSubnet) "Not found on this Wi-Fi. Open QR Drop on ${t.name}." else "Saved address offline — try “Find on Wi-Fi”"
+                }
+            }
+        }.start()
+    }
+
     private fun scan() {
         val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).enableAutoZoom().build()
         GmsBarcodeScanning.getClient(this, options).startScan()
@@ -210,6 +280,16 @@ class MainActivity : ComponentActivity() {
         val context = LocalContext.current
         val askNotes = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
         LaunchedEffect(Unit) { if (Build.VERSION.SDK_INT >= 33) askNotes.launch(Manifest.permission.POST_NOTIFICATIONS) }
+        val askPhotos = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                SyncService.initPhotoWatermark(context)
+                Drop.setPhotoSync(context, true)
+                SyncService.sync(context)
+                Drop.status = "✔ Auto photo/screenshot sync enabled"
+            } else {
+                Drop.status = "Photos permission needed for auto-sync"
+            }
+        }
         val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             Drop.pending.addAll(uris.mapNotNull { Drop.fileOut(context, it) })
         }
@@ -254,6 +334,53 @@ class MainActivity : ComponentActivity() {
                 }
                 Spacer(Modifier.height(10.dp))
                 Clay(Mint, onClick = { photo.launch("image/*") }) { Text("Scan from a photo", fontWeight = FontWeight.Black) }
+            }
+            if (laptop != null) item {
+                val trustedEntry = Drop.isTrusted(laptop.fingerprint)
+                Clay {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(if (trustedEntry != null) "🔐 Trusted: ${laptop.name}" else "Connected to ${laptop.name}", fontWeight = FontWeight.Bold)
+                            Text(
+                                if (trustedEntry != null) "Quick reconnect enabled on this Wi-Fi" else "Save this laptop for safe quick reconnect after timeout",
+                                color = Mute, fontSize = 12.sp
+                            )
+                        }
+                        if (trustedEntry == null) {
+                            Pill("Trust", Teal, Color.White) { trustLaptop(laptop) }
+                        } else {
+                            TextButton({ Drop.removeTrusted(context, laptop.fingerprint) }) { Text("Forget", color = Mute) }
+                        }
+                        TextButton({ Drop.connect(context, null); Drop.status = "Disconnected" }) { Text("✕", color = Coral, fontWeight = FontWeight.Black) }
+                    }
+                }
+            }
+            if (laptop == null && Drop.trusted.isNotEmpty()) item {
+                Clay(Sun) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("🔐 Trusted laptops", Modifier.weight(1f), fontWeight = FontWeight.Black, fontSize = 17.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Auto ", fontSize = 12.sp, color = Mute)
+                            Switch(Drop.autoReconnectState.value, { Drop.setAutoReconnect(context, it) })
+                        }
+                    }
+                    Drop.trusted.toList().forEach { t ->
+                        Spacer(Modifier.height(8.dp))
+                        Column(Modifier.fillMaxWidth().background(Card, RoundedCornerShape(14.dp)).padding(12.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(t.name, fontWeight = FontWeight.Bold)
+                                    Text(t.hosts.firstOrNull().orEmpty(), color = Mute, fontSize = 12.sp)
+                                }
+                                TextButton({ Drop.removeTrusted(context, t.fingerprint) }) { Text("✕", color = Ink) }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Pill("⚡ Reconnect", Teal, Color.White) { reconnectTrusted(t, scanSubnet = false) }
+                                Pill("🔍 Find on Wi-Fi", Peach, Ink) { reconnectTrusted(t, scanSubnet = true) }
+                            }
+                        }
+                    }
+                }
             }
             if (Drop.status.isNotEmpty()) item { Clay(Mint) { Text(Drop.status, fontWeight = FontWeight.Bold) } }
             if (Drop.sending.isNotEmpty()) item {
@@ -351,10 +478,60 @@ class MainActivity : ComponentActivity() {
                 }
             }
             item {
+                Clay(if (Drop.bgReceiveState.value) Mint else Card) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Background receive (Notification)", fontWeight = FontWeight.Bold)
+                            Text("Save files in Download/QRDrop & notify even when app is closed", color = Mute, fontSize = 13.sp)
+                        }
+                        Switch(Drop.bgReceiveState.value, {
+                            Drop.setBgReceive(context, it)
+                            SyncService.sync(context)
+                        })
+                    }
+                }
+            }
+            item {
+                Clay(if (Drop.photoSyncState.value) Mint else Card) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Auto screenshot / photo sync", fontWeight = FontWeight.Bold)
+                            Text("Send new screenshots & photos automatically to laptop Received", color = Mute, fontSize = 13.sp)
+                        }
+                        Switch(Drop.photoSyncState.value, { on ->
+                            if (on) {
+                                if (SyncService.hasPhotoPermission(context)) {
+                                    SyncService.initPhotoWatermark(context)
+                                    Drop.setPhotoSync(context, true)
+                                    SyncService.sync(context)
+                                } else {
+                                    val perm = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
+                                    askPhotos.launch(perm)
+                                }
+                            } else {
+                                Drop.setPhotoSync(context, false)
+                                SyncService.sync(context)
+                            }
+                        })
+                    }
+                    if (Drop.photoSyncState.value) {
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("both" to "Both", "screenshots" to "Screenshots only", "camera" to "Camera photos").forEach { (key, label) ->
+                                val active = Drop.photoModeState.value == key
+                                Pill(label, if (active) Coral else Peach, if (active) Color.White else Ink) {
+                                    Drop.setPhotoMode(context, key)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            item {
                 Text("Copy history", fontWeight = FontWeight.Black, fontSize = 20.sp)
                 Text("Android does not share old clipboard items. This list has what was copied while QR Drop was open, or what you sent to it (select text → QR Drop).", color = Mute, fontSize = 12.sp)
                 Spacer(Modifier.height(8.dp))
-                Pill("Check for update (v1.5)", Card, Mute) { Updater.check(this@MainActivity, "qr-drop", "QRDrop.apk", byHand = true) }
+                Pill("Check for update (v1.6)", Card, Mute) { Updater.check(this@MainActivity, "qr-drop", "QRDrop.apk", byHand = true) }
             }
             itemsIndexed(Drop.history.toList()) { _, text ->
                 Clay {

@@ -112,6 +112,14 @@ public class MainWindow : Window
     int shownVersion = -1;
     string qrData;
 
+    PeerClient peer;
+    bool sendToPeer;
+    Border peerBar;
+    TextBlock peerLabel;
+    Button peerTargetBtn;
+    Button trustedBtn;
+    int shownTrusted = -1;
+
     bool autoClipEnabled;
     readonly string autoClipPath;
     int lastPhoneClipHash;
@@ -147,8 +155,10 @@ public class MainWindow : Window
         share.Children.Add(Pill("Copy QR picture", Teal, Brushes.White, () =>
         { if (qr.Source is BitmapSource picture && Copy(() => Clipboard.SetImage(picture))) status.Text = "✔ QR picture copied"; }));
         share.Children.Add(Pill("Save QR picture", Sun, Ink, SaveQr));
+        share.Children.Add(Pill("Connect from QR photo", Mint, Ink, ConnectFromQrPhoto));
+        share.Children.Add(Pill("Paste QR image", Peach, Ink, ConnectFromClipboardQr));
         left.Children.Add(share);
-        left.Children.Add(Text("No camera? Send the picture to your own phone and use “Scan from a photo”. Share it only with your own phone.", 11, Mute, center: true));
+        left.Children.Add(Text("Use “Connect from QR photo” to link with another laptop.", 11, Mute, center: true));
         left.Children.Add(Text("Open from anywhere:  Ctrl + Alt + Q", 13, Ink, FontWeights.SemiBold, center: true));
 
         var auto = new CheckBox { Content = "Start with Windows", Foreground = Ink, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 10, 0, 4) };
@@ -168,6 +178,19 @@ public class MainWindow : Window
         ctxMenu.IsChecked = Setup.IsContextMenuEnabled();
         ctxMenu.Click += (_, _) => Setup.RegisterContextMenu(Environment.ProcessPath, ctxMenu.IsChecked == true);
         left.Children.Add(ctxMenu);
+
+        var trustCheck = new CheckBox { Content = "Allow quick reconnect (trusted phones)", IsChecked = core.Trust.Enabled, Foreground = Ink, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2, 0, 4) };
+        trustCheck.Click += (_, _) =>
+        {
+            core.Trust.SetEnabled(trustCheck.IsChecked == true);
+            status.Text = core.Trust.Enabled ? "✔ Quick reconnect enabled" : "Quick reconnect paused (QR required)";
+        };
+        left.Children.Add(trustCheck);
+
+        trustedBtn = Pill("Trusted devices (0)", Peach, Ink, ShowTrustedDevices);
+        trustedBtn.HorizontalAlignment = HorizontalAlignment.Center;
+        left.Children.Add(trustedBtn);
+        UpdateTrustedCount();
 
         left.Children.Add(Pill("New code (disconnect old phone)", Peach, Ink, () => { core.Session.Reset(); core.Outbox.Clear(); qrData = null; DrawQr(); status.Text = "New code ready"; }));
         var version = typeof(MainWindow).Assembly.GetName().Version;
@@ -191,10 +214,24 @@ public class MainWindow : Window
         sendRow.Children.Add(Pill("Choose files", Peach, Ink, () =>
         {
             var dialog = new OpenFileDialog { Multiselect = true };
-            if (dialog.ShowDialog(this) == true) foreach (var f in dialog.FileNames) core.Outbox.AddFile(f);
+            if (dialog.ShowDialog(this) != true) return;
+            if (peer != null && sendToPeer) _ = SendToPeerPaths(dialog.FileNames);
+            else foreach (var f in dialog.FileNames) core.Outbox.AddFile(f);
         }));
         sendRow.Children.Add(Pill("Choose folder", Sun, Ink, ChooseFolder));
         send.Children.Add(sendRow);
+
+        var peerPanel = new DockPanel();
+        var peerDisc = Pill("Disconnect", Coral, Brushes.White, DisconnectPeer);
+        DockPanel.SetDock(peerDisc, Dock.Right);
+        peerTargetBtn = Pill("To: Laptop", Card, Ink, () => { sendToPeer = !sendToPeer; RefreshPeerBar(); });
+        DockPanel.SetDock(peerTargetBtn, Dock.Right);
+        peerLabel = Text("", 12, Ink, FontWeights.Bold);
+        peerPanel.Children.Add(peerDisc);
+        peerPanel.Children.Add(peerTargetBtn);
+        peerPanel.Children.Add(peerLabel);
+        peerBar = new Border { Background = Mint, CornerRadius = new CornerRadius(12), Padding = new Thickness(10, 6, 6, 6), Margin = new Thickness(0, 6, 0, 4), Visibility = Visibility.Collapsed, Child = peerPanel };
+        send.Children.Add(peerBar);
 
         var clipSync = new CheckBox { Content = "Auto-sync clipboard (copy here, paste on phone)", IsChecked = autoClipEnabled, Foreground = Ink, Margin = new Thickness(0, 4, 0, 2) };
         clipSync.Click += (_, _) =>
@@ -253,6 +290,15 @@ public class MainWindow : Window
 
         core.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
         core.Connected += () => Dispatcher.BeginInvoke(() => status.Text = "✔ Phone connected");
+        core.Trust.Changed += () => Dispatcher.BeginInvoke(UpdateTrustedCount);
+        core.ApprovePair = (id, name) => Dispatcher.Invoke(() =>
+        {
+            if (!IsVisible) ShowQr();
+            Topmost = true; Topmost = false; Activate();
+            return MessageBox.Show(this,
+                $"Allow “{name}” to quickly reconnect on this Wi-Fi without scanning QR again?\n\nPress Yes only if this is your own device.",
+                "QR Drop — Trust device", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
+        });
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
         timer.Tick += (_, _) => Tick();
         timer.Start();
@@ -290,6 +336,11 @@ public class MainWindow : Window
 
     public void EnqueuePaths(string[] paths, bool showWindowIfOffline = true)
     {
+        if (peer != null && sendToPeer)
+        {
+            _ = SendToPeerPaths(paths);
+            return;
+        }
         int files = 0, folders = 0;
         foreach (var p in paths)
         {
@@ -317,8 +368,9 @@ public class MainWindow : Window
 
     void ChooseFolder()
     {
-        using var dialog = new Forms.FolderBrowserDialog { Description = "Choose a folder to send to your phone", UseDescriptionForTitle = true };
+        using var dialog = new Forms.FolderBrowserDialog { Description = "Choose a folder to send", UseDescriptionForTitle = true };
         if (dialog.ShowDialog() != Forms.DialogResult.OK) return;
+        if (peer != null && sendToPeer) { _ = SendToPeerPaths(new[] { dialog.SelectedPath }); return; }
         int n = core.Outbox.AddFolder(dialog.SelectedPath);
         status.Text = n > 0 ? $"✔ Added {n} files from {Path.GetFileName(dialog.SelectedPath)}" : "That folder is empty";
     }
@@ -380,12 +432,151 @@ public class MainWindow : Window
             else if (Clipboard.ContainsText())
             {
                 var text = Clipboard.GetText();
+                if (peer != null && sendToPeer) { _ = SendToPeerText(text); return; }
                 lastAutoSentHash = text.GetHashCode();
                 core.Outbox.AddText(text);
             }
             else status.Text = "Nothing copied on this laptop";
         }
         catch (COMException) { status.Text = "Clipboard is busy. Try again"; }
+    }
+
+    async void ConnectFromQrPhoto()
+    {
+        var dialog = new OpenFileDialog { Title = "Select a QR Drop image", Filter = "Pictures|*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif" };
+        if (dialog.ShowDialog(this) != true) return;
+        var decoded = QrDecoder.DecodeFile(dialog.FileName);
+        await ConnectPeerFromQr(decoded);
+    }
+
+    async void ConnectFromClipboardQr()
+    {
+        try
+        {
+            if (Clipboard.ContainsImage())
+            {
+                var img = Clipboard.GetImage();
+                await ConnectPeerFromQr(QrDecoder.DecodeBitmap(img));
+                return;
+            }
+            if (Clipboard.ContainsFileDropList())
+            {
+                var file = Clipboard.GetFileDropList().Cast<string>().FirstOrDefault();
+                if (file != null) { await ConnectPeerFromQr(QrDecoder.DecodeFile(file)); return; }
+            }
+            if (Clipboard.ContainsText())
+            {
+                var t = Clipboard.GetText();
+                if (PeerTarget.Parse(t) != null) { await ConnectPeerFromQr(t); return; }
+            }
+            status.Text = "Copy a QR picture first, then click Paste QR image";
+        }
+        catch { status.Text = "Could not read QR from clipboard"; }
+    }
+
+    async System.Threading.Tasks.Task ConnectPeerFromQr(string rawQr)
+    {
+        var target = PeerTarget.Parse(rawQr);
+        if (target == null) { status.Text = "No QR Drop code found in that image"; return; }
+        if (MessageBox.Show(this,
+                $"Connect to laptop “{target.Name}”?\n{string.Join(", ", target.Hosts)}\n\nSay Yes only if you got this QR from your own laptop.",
+                "QR Drop — Connect to laptop", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+
+        DisconnectPeer();
+        status.Text = $"Connecting to {target.Name}…";
+        var client = new PeerClient(target, core);
+        client.StatusChanged += msg => Dispatcher.BeginInvoke(() => status.Text = msg);
+        client.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
+        client.Disconnected += msg => Dispatcher.BeginInvoke(() => { DisconnectPeer(); status.Text = msg; });
+        try
+        {
+            await client.ConnectAsync();
+            peer = client;
+            sendToPeer = true;
+            RefreshPeerBar();
+            status.Text = $"✔ Connected to {target.Name}";
+        }
+        catch (Exception e)
+        {
+            client.Dispose();
+            status.Text = $"Could not reach {target.Name}: {e.Message}";
+        }
+    }
+
+    void DisconnectPeer()
+    {
+        peer?.Dispose();
+        peer = null;
+        sendToPeer = false;
+        RefreshPeerBar();
+    }
+
+    void RefreshPeerBar()
+    {
+        if (peer == null) { peerBar.Visibility = Visibility.Collapsed; return; }
+        peerBar.Visibility = Visibility.Visible;
+        peerLabel.Text = $"💻 Peer: {peer.Target.Name}";
+        peerTargetBtn.Content = sendToPeer ? $"Sending to: {peer.Target.Name}" : "Sending to: Phone";
+    }
+
+    async System.Threading.Tasks.Task SendToPeerText(string text)
+    {
+        var p = peer;
+        if (p == null) return;
+        try { await p.SendTextAsync(text); }
+        catch (Exception e) { status.Text = "Send failed: " + e.Message; }
+    }
+
+    async System.Threading.Tasks.Task SendToPeerPaths(string[] paths)
+    {
+        var p = peer;
+        if (p == null) return;
+        try { await p.SendPathsAsync(paths); }
+        catch (Exception e) { status.Text = "Send failed: " + e.Message; }
+    }
+
+    void UpdateTrustedCount()
+    {
+        var n = core.Trust.Snapshot().Count;
+        if (n == shownTrusted) return;
+        shownTrusted = n;
+        trustedBtn.Content = $"Trusted devices ({n})";
+    }
+
+    void ShowTrustedDevices()
+    {
+        var win = new Window
+        {
+            Title = "Trusted devices", Width = 440, Height = 380, Owner = this,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = Back, Foreground = Ink, FontFamily = FontFamily
+        };
+        var panel = new StackPanel { Margin = new Thickness(16) };
+        panel.Children.Add(Text("Trusted devices", 20, Coral, FontWeights.Black));
+        panel.Children.Add(Text("Devices here can quick-reconnect on the same Wi-Fi via HMAC challenge.", 12, Mute));
+        var listPanel = new StackPanel();
+        void Fill()
+        {
+            listPanel.Children.Clear();
+            var devs = core.Trust.Snapshot();
+            if (devs.Count == 0) listPanel.Children.Add(Raised(Text("No trusted phones yet.\nConnect via QR and press “Trust this laptop” on the phone.", 13, Mute, center: true), Card, 18, 16));
+            foreach (var d in devs)
+            {
+                var row = new DockPanel();
+                var revoke = Pill("Revoke", Peach, Ink, () => { core.Trust.Revoke(d.Id); Fill(); });
+                DockPanel.SetDock(revoke, Dock.Right);
+                row.Children.Add(revoke);
+                var info = new StackPanel();
+                info.Children.Add(Text(d.Name, 14, Ink, FontWeights.Bold));
+                info.Children.Add(Text($"Last seen: {d.LastSeenUtc.ToLocalTime():dd MMM, HH:mm}", 11, Mute));
+                row.Children.Add(info);
+                listPanel.Children.Add(Raised(row, Card, 16, 12));
+            }
+        }
+        Fill();
+        panel.Children.Add(new ScrollViewer { Content = listPanel, MaxHeight = 250, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        win.Content = panel;
+        win.ShowDialog();
     }
 
     void DrawOut()
@@ -442,7 +633,10 @@ public class MainWindow : Window
     void Tick()
     {
         progress.Text = string.Join("\n", core.Active.Values.Select(p =>
-            $"⬇ {(p.Name.Length > 45 ? p.Name[..45] + "…" : p.Name)}   {Size(p.Done)}" + (p.Total > 0 ? " / " + Size(p.Total) : "")));
+        {
+            var arrow = p.Name.StartsWith("⬆") ? "" : "⬇ ";
+            return $"{arrow}{(p.Name.Length > 45 ? p.Name[..45] + "…" : p.Name)}   {Size(p.Done)}" + (p.Total > 0 ? " / " + Size(p.Total) : "");
+        }));
         if (!IsVisible) return;
         phoneState.Text = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(6) ? "● Phone is online" : "Phone app is closed";
         core.Outbox.Snapshot(); // drops old entries

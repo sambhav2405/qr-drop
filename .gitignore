@@ -1,6 +1,7 @@
 data/
 Received/
 dist/
+publish/
 bin/
 obj/
 build/

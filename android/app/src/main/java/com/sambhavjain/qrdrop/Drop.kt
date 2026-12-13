@@ -5,7 +5,9 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.net.Uri
+import android.os.Build
 import android.os.IBinder
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
@@ -14,10 +16,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.Inet4Address
 import java.net.URL
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
@@ -32,12 +41,16 @@ data class Laptop(val hosts: List<String>, val port: Int, val token: String, val
 
         /** Only local-network addresses are accepted. */
         fun parse(text: String): Laptop? = runCatching {
-            val u = Uri.parse(text)
-            require(u.scheme == "qrdrop")
-            val hosts = u.getQueryParameter("h")!!.split(",").filter { private4.matches(it) }
-            val fp = u.getQueryParameter("f")!!
+            val u = java.net.URI(text.trim())
+            require(u.scheme.equals("qrdrop", ignoreCase = true))
+            val q = (u.rawQuery ?: "").split('&').mapNotNull { part ->
+                val i = part.indexOf('=')
+                if (i <= 0) null else part.substring(0, i) to java.net.URLDecoder.decode(part.substring(i + 1), "UTF-8")
+            }.toMap()
+            val hosts = q["h"]!!.split(",").filter { private4.matches(it) }
+            val fp = q["f"]!!.lowercase()
             require(hosts.isNotEmpty() && fp.length == 64)
-            Laptop(hosts, u.getQueryParameter("p")!!.toInt(), u.getQueryParameter("t")!!, fp, u.getQueryParameter("n") ?: "Laptop")
+            Laptop(hosts, q["p"]!!.toInt(), q["t"]!!, fp, q["n"]?.ifBlank { null } ?: "Laptop")
         }.getOrNull()
     }
 }
@@ -46,29 +59,187 @@ data class Laptop(val hosts: List<String>, val port: Int, val token: String, val
 data class Out(val label: String, val text: String? = null, val uri: Uri? = null, val size: Long = -1, val ttl: Long = 0, val loc: String? = null, val rel: String? = null)
 
 class SessionOver : Exception()
+class TrustRevoked : Exception()
+
+data class TrustedLaptop(
+    val hosts: List<String>,
+    val port: Int,
+    val fingerprint: String,
+    val name: String,
+    val pairKey: String,
+    val lastSeen: Long = System.currentTimeMillis()
+) {
+    fun toLaptop(token: String, newHosts: List<String> = hosts) = Laptop(newHosts, port, token, fingerprint, name)
+    fun toJson() = JSONObject().apply {
+        put("hosts", JSONArray(hosts))
+        put("port", port)
+        put("fp", fingerprint)
+        put("name", name)
+        put("key", pairKey)
+        put("lastSeen", lastSeen)
+    }
+    companion object {
+        fun fromJson(o: JSONObject): TrustedLaptop? = runCatching {
+            val h = o.getJSONArray("hosts").let { a -> (0 until a.length()).map { a.getString(it) } }.filter { it.isNotBlank() }
+            val fp = o.getString("fp")
+            val key = o.getString("key")
+            require(h.isNotEmpty() && fp.length == 64 && key.isNotBlank())
+            TrustedLaptop(h, o.getInt("port"), fp, o.getString("name"), key, o.optLong("lastSeen", 0))
+        }.getOrNull()
+    }
+}
 
 /** Something that came from the laptop. */
 data class In(val name: String, val text: String? = null, val uri: Uri? = null)
 
 object Net {
-    private fun open(l: Laptop, host: String, path: String): HttpsURLConnection {
+    private fun openHost(
+        fingerprint: String, host: String, port: Int, path: String, token: String?,
+        connectMs: Int = 3000, readMs: Int = 60000
+    ): HttpsURLConnection {
         // trust exactly the certificate whose hash was in the QR code, nothing else
         val trust = object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<X509Certificate>, type: String) = throw java.security.cert.CertificateException()
             override fun checkServerTrusted(chain: Array<X509Certificate>, type: String) {
                 val hash = MessageDigest.getInstance("SHA-256").digest(chain[0].encoded).joinToString("") { "%02x".format(it) }
-                if (hash != l.fingerprint) throw java.security.cert.CertificateException("wrong laptop")
+                if (hash != fingerprint) throw java.security.cert.CertificateException("wrong laptop")
             }
             override fun getAcceptedIssuers() = arrayOf<X509Certificate>()
         }
         val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
-        return (URL("https://$host:${l.port}$path").openConnection(java.net.Proxy.NO_PROXY) as HttpsURLConnection).apply {
+        return (URL("https://$host:$port$path").openConnection(java.net.Proxy.NO_PROXY) as HttpsURLConnection).apply {
             sslSocketFactory = tls.socketFactory
             setHostnameVerifier { _, _ -> true } // the pinned hash above is the identity check
-            connectTimeout = 3000
-            readTimeout = 60000
-            setRequestProperty("X-Token", l.token)
+            connectTimeout = connectMs
+            readTimeout = readMs
+            if (token != null) setRequestProperty("X-Token", token)
         }
+    }
+
+    private fun open(l: Laptop, host: String, path: String, readMs: Int = 60000): HttpsURLConnection =
+        openHost(l.fingerprint, host, l.port, path, l.token, 3000, readMs)
+
+    fun hmacSha256Hex(rawKey: ByteArray, msg: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(rawKey, "HmacSHA256"))
+        return mac.doFinal(msg.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
+    fun decodeBase64Url(s: String): ByteArray =
+        android.util.Base64.decode(s, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
+
+    fun encodeBase64Url(bytes: ByteArray): String =
+        android.util.Base64.encodeToString(bytes, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
+
+    fun newPairKey(): String = ByteArray(32).also { SecureRandom().nextBytes(it) }.let(::encodeBase64Url)
+
+    private fun postJson(c: HttpsURLConnection, body: JSONObject): Pair<Int, String> {
+        try {
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json")
+            val bytes = body.toString().toByteArray(Charsets.UTF_8)
+            c.setFixedLengthStreamingMode(bytes.size)
+            c.outputStream.use { it.write(bytes) }
+            val code = c.responseCode
+            val stream = if (code in 200..299) c.inputStream else c.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            return code to text
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    fun pair(l: Laptop, host: String, deviceId: String, deviceName: String, pairKey: String) {
+        val c = open(l, host, "/pair", readMs = 45000)
+        val (code, text) = postJson(c, JSONObject().apply {
+            put("id", deviceId)
+            put("name", deviceName)
+            put("key", pairKey)
+        })
+        when (code) {
+            200 -> Unit
+            401 -> throw SessionOver()
+            403 -> throw TrustRevoked()
+            else -> throw java.io.IOException("Pair failed ($code): $text")
+        }
+    }
+
+    private fun localSubnetCandidates(context: Context): List<String> {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return emptyList()
+        val net = cm.activeNetwork ?: return emptyList()
+        val lp = cm.getLinkProperties(net) ?: return emptyList()
+        val v4 = lp.linkAddresses.firstOrNull { it.address is Inet4Address && !it.address.isLoopbackAddress } ?: return emptyList()
+        val ip = v4.address.hostAddress ?: return emptyList()
+        val parts = ip.split('.')
+        if (parts.size != 4) return emptyList()
+        val prefix = "${parts[0]}.${parts[1]}.${parts[2]}."
+        val selfLast = parts[3].toIntOrNull()
+        return (1..254).filter { it != selfLast }.map { "$prefix$it" }
+    }
+
+    fun findPinnedHost(t: TrustedLaptop, context: Context? = null, allowSubnetScan: Boolean = false): String {
+        for (h in t.hosts) {
+            runCatching {
+                val c = openHost(t.fingerprint, h, t.port, "/challenge", null, connectMs = 1500, readMs = 3000)
+                val (code, _) = postJson(c, JSONObject().put("id", ""))
+                if (code == 200 || code == 403 || code == 400) return h
+            }
+        }
+        if (!allowSubnetScan || context == null) throw java.io.IOException("Laptop not found on saved Wi-Fi address")
+        val candidates = localSubnetCandidates(context).filter { it !in t.hosts }
+        if (candidates.isEmpty()) throw java.io.IOException("No local Wi-Fi network")
+        val found = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val pool = Executors.newFixedThreadPool(24)
+        try {
+            val futures = candidates.map { h ->
+                pool.submit {
+                    if (found.get() != null) return@submit
+                    runCatching {
+                        val c = openHost(t.fingerprint, h, t.port, "/challenge", null, connectMs = 350, readMs = 1200)
+                        val (code, _) = postJson(c, JSONObject().put("id", ""))
+                        if (code == 200 || code == 403 || code == 400) found.compareAndSet(null, h)
+                    }
+                }
+            }
+            for (f in futures) {
+                if (found.get() != null) break
+                runCatching { f.get(4, TimeUnit.SECONDS) }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+        return found.get() ?: throw java.io.IOException("Laptop not reachable on this Wi-Fi")
+    }
+
+    fun reconnect(t: TrustedLaptop, deviceId: String, allowSubnetScan: Boolean = false, context: Context? = null): Laptop {
+        val host = findPinnedHost(t, context, allowSubnetScan)
+        val (cCode, cBody) = postJson(openHost(t.fingerprint, host, t.port, "/challenge", null, 3000, 10000), JSONObject().put("id", deviceId))
+        if (cCode == 403) throw TrustRevoked()
+        if (cCode != 200) throw java.io.IOException("Challenge failed ($cCode)")
+        val nonce = JSONObject(cBody).getString("nonce")
+        val keyBytes = decodeBase64Url(t.pairKey)
+        val sig = hmacSha256Hex(keyBytes, "$nonce|$deviceId|${t.fingerprint}")
+        val (rCode, rBody) = postJson(openHost(t.fingerprint, host, t.port, "/reconnect", null, 3000, 10000), JSONObject().apply {
+            put("id", deviceId)
+            put("nonce", nonce)
+            put("sig", sig)
+        })
+        if (rCode == 403) throw TrustRevoked()
+        if (rCode != 200) throw java.io.IOException("Reconnect failed ($rCode)")
+        val o = JSONObject(rBody)
+        val token = o.getString("token")
+        val name = o.optString("name", t.name)
+        val hostsArr = o.optJSONArray("hosts")
+        val updatedHosts = buildList {
+            add(host)
+            if (hostsArr != null) for (i in 0 until hostsArr.length()) {
+                val h = hostsArr.getString(i)
+                if (h !in this) add(h)
+            }
+            for (h in t.hosts) if (h !in this) add(h)
+        }
+        return Laptop(updatedHosts, t.port, token, t.fingerprint, name)
     }
 
     /** First address that answers. */
@@ -196,6 +367,7 @@ object Drop {
     val pending = mutableStateListOf<Out>()
     val history = mutableStateListOf<String>()
     val received = mutableStateListOf<In>()
+    val trusted = mutableStateListOf<TrustedLaptop>()
     fun lastIn(c: Context) = prefs(c).getLong("lastIn", 0)
     fun setLastIn(c: Context, v: Long) = prefs(c).edit().putLong("lastIn", v).apply()
     val queue = ConcurrentLinkedQueue<Out>()
@@ -203,17 +375,52 @@ object Drop {
 
     private fun prefs(c: Context) = c.getSharedPreferences("drop", Context.MODE_PRIVATE)
 
+    fun deviceId(c: Context): String {
+        val p = prefs(c)
+        return p.getString("deviceId", null) ?: UUID.randomUUID().toString().also { p.edit().putString("deviceId", it).apply() }
+    }
+
+    fun deviceName(): String = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android phone"
+
     fun load(c: Context) {
         if (loaded) return
         loaded = true
         laptop = prefs(c).getString("laptop", null)?.let { Laptop.parse(it) }
         val a = JSONArray(prefs(c).getString("history", "[]"))
         for (i in 0 until a.length()) history.add(a.getString(i))
+        val tr = runCatching { JSONArray(prefs(c).getString("trusted", "[]")) }.getOrNull() ?: JSONArray()
+        for (i in 0 until tr.length()) TrustedLaptop.fromJson(tr.getJSONObject(i))?.let { trusted.add(it) }
     }
 
     fun connect(c: Context, l: Laptop?) {
         laptop = l
         prefs(c).edit().putString("laptop", l?.link()).apply()
+        if (l != null) {
+            val idx = trusted.indexOfFirst { it.fingerprint == l.fingerprint }
+            if (idx >= 0) {
+                trusted[idx] = trusted[idx].copy(hosts = l.hosts, name = l.name, lastSeen = System.currentTimeMillis())
+                saveTrustedList(c)
+            }
+        }
+        SyncService.sync(c)
+    }
+
+    fun isTrusted(fingerprint: String): TrustedLaptop? = trusted.firstOrNull { it.fingerprint == fingerprint }
+
+    fun saveTrusted(c: Context, l: Laptop, pairKey: String) {
+        trusted.removeAll { it.fingerprint == l.fingerprint }
+        trusted.add(0, TrustedLaptop(l.hosts, l.port, l.fingerprint, l.name, pairKey, System.currentTimeMillis()))
+        saveTrustedList(c)
+    }
+
+    fun removeTrusted(c: Context, fingerprint: String) {
+        if (trusted.removeAll { it.fingerprint == fingerprint }) saveTrustedList(c)
+    }
+
+    private fun saveTrustedList(c: Context) {
+        val arr = JSONArray()
+        trusted.forEach { arr.put(it.toJson()) }
+        prefs(c).edit().putString("trusted", arr.toString()).apply()
     }
 
     fun remember(c: Context, text: String) {
@@ -226,19 +433,37 @@ object Drop {
 
     fun saveHistory(c: Context) = prefs(c).edit().putString("history", JSONArray(history.toList()).toString()).apply()
 
-    var autoClip: Boolean = true
-        private set
     var autoClipState = mutableStateOf(true)
+    val copyPathState = mutableStateOf(false)
+    val bgReceiveState = mutableStateOf(false)
+    val photoSyncState = mutableStateOf(false)
+    val photoModeState = mutableStateOf("both") // both, screenshots, camera
+    val autoReconnectState = mutableStateOf(true)
+
     fun loadAuto(c: Context) {
-        autoClipState.value = prefs(c).getBoolean("auto", true)
-        copyPathState.value = prefs(c).getBoolean("copyPath", false)
+        val p = prefs(c)
+        autoClipState.value = p.getBoolean("auto", true)
+        copyPathState.value = p.getBoolean("copyPath", false)
+        bgReceiveState.value = p.getBoolean("bgReceive", false)
+        photoSyncState.value = p.getBoolean("photoSync", false)
+        photoModeState.value = p.getString("photoMode", "both") ?: "both"
+        autoReconnectState.value = p.getBoolean("autoReconnect", true)
     }
     fun setAuto(c: Context, v: Boolean) { autoClipState.value = v; prefs(c).edit().putBoolean("auto", v).apply() }
     fun lastAuto(c: Context) = prefs(c).getInt("lastAuto", 0)
     fun setLastAuto(c: Context, v: Int) = prefs(c).edit().putInt("lastAuto", v).apply()
 
-    val copyPathState = mutableStateOf(false)
     fun setCopyPath(c: Context, v: Boolean) { copyPathState.value = v; prefs(c).edit().putBoolean("copyPath", v).apply() }
+    fun setBgReceive(c: Context, v: Boolean) { bgReceiveState.value = v; prefs(c).edit().putBoolean("bgReceive", v).apply() }
+    fun setPhotoSync(c: Context, v: Boolean) { photoSyncState.value = v; prefs(c).edit().putBoolean("photoSync", v).apply() }
+    fun setPhotoMode(c: Context, v: String) { photoModeState.value = v; prefs(c).edit().putString("photoMode", v).apply() }
+    fun setAutoReconnect(c: Context, v: Boolean) { autoReconnectState.value = v; prefs(c).edit().putBoolean("autoReconnect", v).apply() }
+
+    fun lastPhotoId(c: Context) = prefs(c).getLong("lastPhotoId", 0L)
+    fun lastPhotoSec(c: Context) = prefs(c).getLong("lastPhotoSec", 0L)
+    fun setPhotoWatermark(c: Context, id: Long, sec: Long) {
+        prefs(c).edit().putLong("lastPhotoId", id).putLong("lastPhotoSec", sec).apply()
+    }
 
     fun fileOut(c: Context, uri: Uri, ttl: Long = 0): Out? {
         // only content handed to us by another app; never a path into our own private files
@@ -354,9 +579,10 @@ class SendService : Service() {
         var sent = 0
         var host: String? = null
         var error: String? = null
+        var retriedTrust = false
         while (true) {
             val out = Drop.queue.poll() ?: break
-            val l = Drop.laptop ?: run { error = "Scan the QR first"; null } ?: break
+            var l = Drop.laptop ?: run { error = "Scan the QR first"; null } ?: break
             try {
                 if (host == null) host = Net.reach(l)
                 main.post { Drop.sending = out.label; Drop.fraction = -1f }
@@ -371,9 +597,25 @@ class SendService : Service() {
                     }
                 }
                 sent++
+                retriedTrust = false
             } catch (e: SessionOver) {
+                val trusted = if (!retriedTrust && Drop.autoReconnectState.value) Drop.isTrusted(l.fingerprint) else null
+                if (trusted != null) {
+                    retriedTrust = true
+                    val renewed = runCatching { Net.reconnect(trusted, Drop.deviceId(this)) }
+                    val refreshed = renewed.getOrNull()
+                    if (refreshed != null) {
+                        main.post { Drop.connect(this, refreshed) }
+                        host = null
+                        Drop.queue.add(out)
+                        continue
+                    }
+                    if (renewed.exceptionOrNull() is TrustRevoked) {
+                        main.post { Drop.removeTrusted(this, trusted.fingerprint) }
+                    }
+                }
                 main.post { Drop.connect(this, null) }
-                error = "Code expired. Press Ctrl+Alt+Q on the laptop and scan again"
+                error = "Code expired. Tap Reconnect or press Ctrl+Alt+Q on the laptop"
                 main.post { Drop.pending.add(out) }
                 break
             } catch (e: Exception) {
