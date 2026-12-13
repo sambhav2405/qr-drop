@@ -3,8 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#F2674A">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="QR Drop">
 <title>QR Drop — Instant Share Across Phone, Laptop &amp; Web</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='18' fill='%23F2674A'/><rect x='14' y='14' width='14' height='14' rx='3' fill='%23fff'/><rect x='36' y='14' width='14' height='14' rx='3' fill='%23fff'/><rect x='14' y='36' width='14' height='14' rx='3' fill='%23fff'/><rect x='36' y='36' width='14' height='14' rx='4' fill='%23CDF3E9'/></svg>">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="apple-touch-icon" href="./apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
 <style>
 :root{
   --back:#FFEEDE;--card:#FFF8F1;--ink:#4A2A22;--mute:#8A6A5E;
@@ -78,7 +84,11 @@ textarea:focus{border-color:var(--teal)}
         <small>iPhone, Android, Tablet, MacBook, Linux &amp; Windows • Zero-install E2EE</small>
       </div>
     </div>
-    <div id="connBadge" class="badge"><span class="dot"></span><span id="connText">Not linked yet</span></div>
+    <div class="row">
+      <button class="btn sun sm" id="btnInstallPwa" style="display:none">📲 Install App</button>
+      <div id="connBadge" class="badge"><span class="dot"></span><span id="connText">Not linked yet</span></div>
+      <button class="btn soft sm" id="btnForget" style="display:none" title="Disconnect saved device">✕</button>
+    </div>
   </div>
 
   <div class="grid">
@@ -287,7 +297,7 @@ textarea:focus{border-color:var(--teal)}
     return longUrl;
   }
 
-  function applySession(fp, relay, name, role) {
+  function applySession(fp, relay, name, role, persist = true) {
     state.fp = fp;
     state.relay = relay;
     state.name = name || "Laptop";
@@ -295,15 +305,32 @@ textarea:focus{border-color:var(--teal)}
     state.lastMsgId = "all";
     $("connBadge").classList.add("ok");
     $("connText").textContent = role === "host" ? `Web Room: ${state.name}` : `Connected · ${state.name}`;
+    $("btnForget").style.display = "inline-flex";
     const longUrl = `${location.origin}${location.pathname}#f=${fp}&r=${encodeURIComponent(relay)}&n=${encodeURIComponent(state.name)}`;
     $("longUrlOut").value = longUrl;
     $("shareLinksArea").style.display = "flex";
     $("btnCopyRoomQr").style.display = "inline-flex";
     renderQr(longUrl);
     if (role === "host") makeShortUrl(longUrl);
+    if (persist && role === "client") {
+      try { localStorage.setItem("qrdrop_saved_v1", JSON.stringify({ fp, relay, name: state.name })); } catch {}
+    }
     toast(role === "host" ? "✔ Web Room ready — share QR or Short Link!" : `✔ Linked to ${state.name}`);
     startPolling();
   }
+
+  $("btnForget").onclick = () => {
+    try { localStorage.removeItem("qrdrop_saved_v1"); } catch {}
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.fp = ""; state.relay = ""; state.name = "";
+    $("connBadge").classList.remove("ok");
+    $("connText").textContent = "Not linked yet";
+    $("btnForget").style.display = "none";
+    $("shareLinksArea").style.display = "none";
+    $("btnCopyRoomQr").style.display = "none";
+    $("qrWrap").style.display = "none";
+    toast("Disconnected saved device");
+  };
 
   function randHex(len) {
     return Array.from(crypto.getRandomValues(new Uint8Array(len / 2))).map(b => b.toString(16).padStart(2, "0")).join("");
@@ -466,12 +493,53 @@ textarea:focus{border-color:var(--teal)}
 
   $("btnRefresh").onclick = pollOnce;
 
-  // Auto-connect if launched via QR / Share URL
+  // PWA Service Worker & Install prompt (Android / Desktop Chrome / Edge + iOS Safari guide)
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+  }
+  let deferredInstall = null;
+  const isStandalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+  const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  window.addEventListener("beforeinstallprompt", e => {
+    e.preventDefault();
+    deferredInstall = e;
+    if (!isStandalone) $("btnInstallPwa").style.display = "inline-flex";
+  });
+  window.addEventListener("appinstalled", () => {
+    deferredInstall = null;
+    $("btnInstallPwa").style.display = "none";
+    toast("✔ QR Drop PWA installed!");
+  });
+  if (isIos && !isStandalone) $("btnInstallPwa").style.display = "inline-flex";
+  $("btnInstallPwa").onclick = async () => {
+    if (deferredInstall) {
+      deferredInstall.prompt();
+      await deferredInstall.userChoice;
+      deferredInstall = null;
+      return;
+    }
+    if (isIos) toast("iPhone/iPad: Tap Share (↑) at bottom → 'Add to Home Screen'");
+  };
+
+  // Auto-connect if launched via QR / Share URL, or restore last saved laptop in PWA
   const initial = parseParams(location.hash || location.search);
   if (initial) {
     applySession(initial.fp, initial.relay, initial.name, "client");
   } else if (IS_LOCAL_HOST) {
     pollOnce();
+  } else {
+    try {
+      const saved = JSON.parse(localStorage.getItem("qrdrop_saved_v1") || "null");
+      if (saved && saved.fp && saved.relay) applySession(saved.fp, saved.relay, saved.name, "client", false);
+    } catch {}
+  }
+
+  // Handle Web Share Target (when shared to installed QR Drop PWA)
+  const sp = new URLSearchParams(location.search);
+  const sharedText = [sp.get("title"), sp.get("text"), sp.get("url")].filter(Boolean).join("\n").trim();
+  if (sharedText) {
+    $("txtMsg").value = sharedText;
+    toast("Ready to send shared item — tap Send Text / Link!");
   }
 })();
 </script>
