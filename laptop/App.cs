@@ -101,11 +101,13 @@ public class MainWindow : Window
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
     readonly Core core;
-    readonly Image qr = new() { Width = 280, Height = 280 };
+    readonly Image qr = new() { Width = 228, Height = 228 };
     readonly TextBlock status, progress;
+    readonly Border progressBar, outWrap;
     readonly StackPanel list = new();
     readonly StackPanel outList = new();
     TextBlock phoneState;
+    Border phoneBadge;
     int shownOut = -1;
     readonly List<(TextBlock, Item)> timers = new();
     readonly Forms.NotifyIcon tray;
@@ -119,6 +121,11 @@ public class MainWindow : Window
     Button peerTargetBtn;
     Button trustedBtn;
     int shownTrusted = -1;
+
+    CheckBox relayCheck;
+    Button relayQuickBtn;
+    StackPanel pairTab, settingsTab;
+    Button pairTabBtn, settingsTabBtn;
 
     bool autoClipEnabled;
     readonly string autoClipPath;
@@ -134,7 +141,7 @@ public class MainWindow : Window
     {
         this.core = core;
         Title = "QR Drop";
-        Width = 960; Height = 680; MinWidth = 860; MinHeight = 600;
+        Width = 960; Height = 660; MinWidth = 860; MinHeight = 600;
         Background = Back;
         FontFamily = new FontFamily("Segoe UI");
         Foreground = Ink;
@@ -148,36 +155,110 @@ public class MainWindow : Window
         cloudRelayEnabled = File.Exists(cloudRelayPath) && File.ReadAllText(cloudRelayPath).Trim() == "1";
         relay = new RelayBridge(core);
         relay.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
-        relay.StatusChanged += msg => Dispatcher.BeginInvoke(() => status.Text = msg);
+        relay.StatusChanged += msg => Dispatcher.BeginInvoke(() => SetStatus(msg));
 
-        var grid = new Grid { Margin = new Thickness(18) };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(360) });
+        var grid = new Grid { Margin = new Thickness(16) };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(345) });
         grid.ColumnDefinitions.Add(new ColumnDefinition());
 
-        var left = new StackPanel();
-        left.Children.Add(Text("QR Drop", 30, Coral, FontWeights.Black, center: true));
-        left.Children.Add(Text("Scan with the QR Drop app on your phone", 13, Mute, center: true));
-        left.Children.Add(new Border { Background = Brushes.White, CornerRadius = new CornerRadius(24), Padding = new Thickness(10), Margin = new Thickness(0, 14, 0, 10), HorizontalAlignment = HorizontalAlignment.Center, Child = qr });
-        status = Text("", 13, Teal, FontWeights.Bold, center: true);
-        left.Children.Add(status);
-        var share = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Center };
-        share.Children.Add(Pill("Copy QR picture", Teal, Brushes.White, () =>
-        { if (qr.Source is BitmapSource picture && Copy(() => Clipboard.SetImage(picture))) status.Text = "✔ QR picture copied"; }));
-        share.Children.Add(Pill("Save QR picture", Sun, Ink, SaveQr));
-        share.Children.Add(Pill("Connect from QR photo", Mint, Ink, ConnectFromQrPhoto));
-        share.Children.Add(Pill("Paste QR image", Peach, Ink, ConnectFromClipboardQr));
-        left.Children.Add(share);
-        left.Children.Add(Text("Use “Connect from QR photo” to link with another laptop.", 11, Mute, center: true));
-        left.Children.Add(Text("Open from anywhere:  Ctrl + Alt + Q", 13, Ink, FontWeights.SemiBold, center: true));
+        // --- LEFT COLUMN: Separated into "Pair QR" & "Settings" tabs ---
+        var leftShell = new DockPanel();
 
-        var auto = new CheckBox { Content = "Start with Windows", Foreground = Ink, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 10, 0, 4) };
-        using (var key = Registry.CurrentUser.OpenSubKey(RunKey)) auto.IsChecked = key?.GetValue("QRDrop") != null;
-        var firstRun = Path.Combine(core.Data, "first-run-done");
-        auto.Click += (_, _) => SetAutoStart(auto.IsChecked == true);
-        if (mayAutoStart && !File.Exists(firstRun)) { SetAutoStart(true); auto.IsChecked = true; File.WriteAllText(firstRun, ""); }
-        left.Children.Add(auto);
+        var tabBarGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+        tabBarGrid.ColumnDefinitions.Add(new ColumnDefinition());
+        tabBarGrid.ColumnDefinitions.Add(new ColumnDefinition());
+        pairTabBtn = Pill("▣  Pair QR", Teal, Brushes.White, () => SelectLeftTab(0));
+        pairTabBtn.Margin = new Thickness(0, 0, 4, 0);
+        settingsTabBtn = Pill("⚙  Settings", Brushes.Transparent, Ink, () => SelectLeftTab(1));
+        settingsTabBtn.Margin = new Thickness(4, 0, 0, 0);
+        Grid.SetColumn(settingsTabBtn, 1);
+        tabBarGrid.Children.Add(pairTabBtn);
+        tabBarGrid.Children.Add(settingsTabBtn);
+        var tabBarWrap = new Border { Background = Back, CornerRadius = new CornerRadius(18), Padding = new Thickness(5), Child = tabBarGrid };
+        DockPanel.SetDock(tabBarWrap, Dock.Top);
+        leftShell.Children.Add(tabBarWrap);
 
-        var ctxMenu = new CheckBox { Content = "Right-click “Send to phone”", Foreground = Ink, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2, 0, 8) };
+        status = Text("Ready to scan", 12, Teal, FontWeights.SemiBold, center: true);
+        var statusBar = new Border
+        {
+            Background = Back, CornerRadius = new CornerRadius(12), Padding = new Thickness(10, 6, 10, 6),
+            Margin = new Thickness(0, 10, 0, 0), Child = status
+        };
+        DockPanel.SetDock(statusBar, Dock.Bottom);
+        leftShell.Children.Add(statusBar);
+
+        // Tab 0: Clean QR Pairing
+        pairTab = new StackPanel();
+        pairTab.Children.Add(Text("QR Drop", 26, Coral, FontWeights.Black, center: true));
+        pairTab.Children.Add(Text("Scan with QR Drop on phone", 12, Mute, center: true));
+        pairTab.Children.Add(new Border
+        {
+            Background = Brushes.White, CornerRadius = new CornerRadius(22), Padding = new Thickness(10),
+            Margin = new Thickness(0, 10, 0, 10), HorizontalAlignment = HorizontalAlignment.Center, Child = qr
+        });
+
+        var qrActions = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 10) };
+        qrActions.Children.Add(Pill("Copy QR", Teal, Brushes.White, () =>
+        { if (qr.Source is BitmapSource picture && Copy(() => Clipboard.SetImage(picture))) SetStatus("✔ QR picture copied"); }));
+        qrActions.Children.Add(Pill("Save QR", Sun, Ink, SaveQr));
+        qrActions.Children.Add(Pill("New code", Peach, Ink, () =>
+        {
+            core.Session.Reset(); core.RotateRelay(); core.Outbox.Clear(); qrData = null; DrawQr(); SetStatus("New code ready");
+        }));
+        pairTab.Children.Add(qrActions);
+
+        var modeBox = new StackPanel();
+        modeBox.Children.Add(Text("TRANSFER MODE", 10, Mute, FontWeights.Black, center: true));
+        var modeRow = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 4, 0, 0) };
+        modeRow.Children.Add(Pill("🔌 USB Cable", Mint, Ink, CheckUsb));
+        relayQuickBtn = Pill(cloudRelayEnabled ? "☁ Relay: ON" : "☁ Relay: OFF", cloudRelayEnabled ? Teal : Peach, cloudRelayEnabled ? Brushes.White : Ink, () => SetCloudRelay(!cloudRelayEnabled));
+        modeRow.Children.Add(relayQuickBtn);
+        modeBox.Children.Add(modeRow);
+        pairTab.Children.Add(SoftSection(modeBox, Back, 16, 10));
+
+        var peerHint = Pill("💻 Link another laptop →", Card, Mute, () => SelectLeftTab(1));
+        peerHint.HorizontalAlignment = HorizontalAlignment.Center;
+        peerHint.Margin = new Thickness(0, 6, 0, 0);
+        pairTab.Children.Add(peerHint);
+
+        // Tab 1: Neatly separated Settings sections
+        settingsTab = new StackPanel { Visibility = Visibility.Collapsed };
+
+        var linkSec = new StackPanel();
+        linkSec.Children.Add(Text("💻 Link another laptop", 14, Ink, FontWeights.Bold));
+        linkSec.Children.Add(Text("Connect directly to another PC running QR Drop", 11, Mute));
+        var linkBtns = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
+        linkBtns.Children.Add(Pill("From QR photo", Teal, Brushes.White, ConnectFromQrPhoto));
+        linkBtns.Children.Add(Pill("Paste QR", Sun, Ink, ConnectFromClipboardQr));
+        linkSec.Children.Add(linkBtns);
+        settingsTab.Children.Add(SoftSection(linkSec, Mint, 16, 12));
+
+        var trustSec = new StackPanel();
+        trustSec.Children.Add(Text("🔐 Trusted phones", 14, Ink, FontWeights.Bold));
+        var trustCheck = new CheckBox { Content = "Quick reconnect without QR", IsChecked = core.Trust.Enabled, Foreground = Ink, Margin = new Thickness(0, 6, 0, 6) };
+        trustCheck.Click += (_, _) =>
+        {
+            core.Trust.SetEnabled(trustCheck.IsChecked == true);
+            SetStatus(core.Trust.Enabled ? "✔ Quick reconnect enabled" : "Quick reconnect paused (QR required)");
+        };
+        trustSec.Children.Add(trustCheck);
+        trustedBtn = Pill("Manage trusted (0)", Card, Ink, ShowTrustedDevices);
+        trustedBtn.HorizontalAlignment = HorizontalAlignment.Left;
+        trustSec.Children.Add(trustedBtn);
+        UpdateTrustedCount();
+        settingsTab.Children.Add(SoftSection(trustSec, Peach, 16, 12));
+
+        var prefSec = new StackPanel();
+        prefSec.Children.Add(Text("⚡ Transfer & Windows", 14, Ink, FontWeights.Bold));
+        relayCheck = new CheckBox { Content = "Encrypted relay (diff Wi-Fi, ≤12 MB)", IsChecked = cloudRelayEnabled, Foreground = Ink, Margin = new Thickness(0, 6, 0, 4) };
+        relayCheck.Click += (_, _) => SetCloudRelay(relayCheck.IsChecked == true);
+        prefSec.Children.Add(relayCheck);
+
+        var clipSync = new CheckBox { Content = "Auto-sync laptop clipboard", IsChecked = autoClipEnabled, Foreground = Ink, Margin = new Thickness(0, 2, 0, 4) };
+        clipSync.Click += (_, _) => SetAutoClip(clipSync.IsChecked == true);
+        prefSec.Children.Add(clipSync);
+
+        var ctxMenu = new CheckBox { Content = "Right-click “Send to phone”", Foreground = Ink, Margin = new Thickness(0, 2, 0, 4) };
         var ctxSetupFlag = Path.Combine(core.Data, "ctx-menu-done");
         if (mayAutoStart && !File.Exists(ctxSetupFlag))
         {
@@ -186,52 +267,51 @@ public class MainWindow : Window
         }
         ctxMenu.IsChecked = Setup.IsContextMenuEnabled();
         ctxMenu.Click += (_, _) => Setup.RegisterContextMenu(Environment.ProcessPath, ctxMenu.IsChecked == true);
-        left.Children.Add(ctxMenu);
+        prefSec.Children.Add(ctxMenu);
 
-        var trustCheck = new CheckBox { Content = "Allow quick reconnect (trusted phones)", IsChecked = core.Trust.Enabled, Foreground = Ink, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2, 0, 4) };
-        trustCheck.Click += (_, _) =>
-        {
-            core.Trust.SetEnabled(trustCheck.IsChecked == true);
-            status.Text = core.Trust.Enabled ? "✔ Quick reconnect enabled" : "Quick reconnect paused (QR required)";
-        };
-        left.Children.Add(trustCheck);
+        var auto = new CheckBox { Content = "Start with Windows", Foreground = Ink, Margin = new Thickness(0, 2, 0, 2) };
+        using (var key = Registry.CurrentUser.OpenSubKey(RunKey)) auto.IsChecked = key?.GetValue("QRDrop") != null;
+        var firstRun = Path.Combine(core.Data, "first-run-done");
+        auto.Click += (_, _) => SetAutoStart(auto.IsChecked == true);
+        if (mayAutoStart && !File.Exists(firstRun)) { SetAutoStart(true); auto.IsChecked = true; File.WriteAllText(firstRun, ""); }
+        prefSec.Children.Add(auto);
+        settingsTab.Children.Add(SoftSection(prefSec, Back, 16, 12));
 
-        left.Children.Add(Pill("🔌 Connect USB cable", Mint, Ink, CheckUsb));
-        var relayCheck = new CheckBox { Content = "Encrypted relay (different Wi-Fi, ≤12 MB)", IsChecked = cloudRelayEnabled, Foreground = Ink, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2, 0, 4) };
-        relayCheck.Click += (_, _) =>
-        {
-            cloudRelayEnabled = relayCheck.IsChecked == true;
-            try { File.WriteAllText(cloudRelayPath, cloudRelayEnabled ? "1" : "0"); } catch { }
-            relay.SetEnabled(cloudRelayEnabled, () => IsVisible);
-            status.Text = cloudRelayEnabled ? "✔ E2EE cloud relay on (AES-256-GCM)" : "Cloud relay off";
-        };
-        left.Children.Add(relayCheck);
-
-        trustedBtn = Pill("Trusted devices (0)", Peach, Ink, ShowTrustedDevices);
-        trustedBtn.HorizontalAlignment = HorizontalAlignment.Center;
-        left.Children.Add(trustedBtn);
-        UpdateTrustedCount();
-
-        left.Children.Add(Pill("New code (disconnect old phone)", Peach, Ink, () => { core.Session.Reset(); core.RotateRelay(); core.Outbox.Clear(); qrData = null; DrawQr(); status.Text = "New code ready"; }));
+        var footSec = new DockPanel { Margin = new Thickness(0, 4, 0, 0) };
         var version = typeof(MainWindow).Assembly.GetName().Version;
-        var check = Pill($"Check for update  (v{version.Major}.{version.Minor})", Card, Mute, () => Updater.Check(true));
-        check.HorizontalAlignment = HorizontalAlignment.Center;
-        left.Children.Add(check);
-        var leftCard = Raised(new ScrollViewer { Content = left, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, Card, 30, 14);
-        leftCard.Margin = new Thickness(0, 0, 16, 0);
+        var check = Pill($"Update (v{version.Major}.{version.Minor})", Sun, Ink, () => Updater.Check(true));
+        DockPanel.SetDock(check, Dock.Right);
+        footSec.Children.Add(check);
+        footSec.Children.Add(Text("Shortcut: Ctrl + Alt + Q", 11, Mute, FontWeights.SemiBold));
+        settingsTab.Children.Add(footSec);
+
+        var leftBody = new StackPanel();
+        leftBody.Children.Add(pairTab);
+        leftBody.Children.Add(settingsTab);
+        leftShell.Children.Add(new ScrollViewer { Content = leftBody, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+
+        var leftCard = Raised(leftShell, Card, 26, 14);
+        leftCard.Margin = new Thickness(0, 0, 14, 0);
         grid.Children.Add(leftCard);
 
+        // --- RIGHT COLUMN: Send Card + Received Feed ---
         var right = new DockPanel();
         var send = new StackPanel();
-        var sendHead = new DockPanel();
-        phoneState = Text("", 12, Mute);
-        DockPanel.SetDock(phoneState, Dock.Right);
-        sendHead.Children.Add(phoneState);
+        var sendHead = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+        phoneState = Text("Offline", 11, Ink, FontWeights.Bold);
+        phoneBadge = new Border
+        {
+            Background = Peach, CornerRadius = new CornerRadius(12), Padding = new Thickness(10, 3, 10, 4),
+            VerticalAlignment = VerticalAlignment.Center, Child = phoneState
+        };
+        DockPanel.SetDock(phoneBadge, Dock.Right);
+        sendHead.Children.Add(phoneBadge);
         sendHead.Children.Add(Text("Send to phone", 18, Ink, FontWeights.Black));
         send.Children.Add(sendHead);
-        var sendRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
-        sendRow.Children.Add(Pill("Send copied", Teal, Brushes.White, SendCopied));
-        sendRow.Children.Add(Pill("Choose files", Peach, Ink, () =>
+
+        var sendRow = new WrapPanel();
+        sendRow.Children.Add(Pill("📋 Send copied", Teal, Brushes.White, SendCopied));
+        sendRow.Children.Add(Pill("📄 Files", Peach, Ink, () =>
         {
             var dialog = new OpenFileDialog { Multiselect = true };
             if (dialog.ShowDialog(this) != true) return;
@@ -242,32 +322,28 @@ public class MainWindow : Window
                 RelayOutIfOffline(dialog.FileNames);
             }
         }));
-        sendRow.Children.Add(Pill("Choose folder", Sun, Ink, ChooseFolder));
+        sendRow.Children.Add(Pill("📁 Folder", Sun, Ink, ChooseFolder));
         send.Children.Add(sendRow);
 
         var peerPanel = new DockPanel();
         var peerDisc = Pill("Disconnect", Coral, Brushes.White, DisconnectPeer);
         DockPanel.SetDock(peerDisc, Dock.Right);
-        peerTargetBtn = Pill("To: Laptop", Card, Ink, () => { sendToPeer = !sendToPeer; RefreshPeerBar(); });
+        peerTargetBtn = Pill("Sending to: Laptop", Card, Ink, () => { sendToPeer = !sendToPeer; RefreshPeerBar(); });
         DockPanel.SetDock(peerTargetBtn, Dock.Right);
         peerLabel = Text("", 12, Ink, FontWeights.Bold);
         peerPanel.Children.Add(peerDisc);
         peerPanel.Children.Add(peerTargetBtn);
         peerPanel.Children.Add(peerLabel);
-        peerBar = new Border { Background = Mint, CornerRadius = new CornerRadius(12), Padding = new Thickness(10, 6, 6, 6), Margin = new Thickness(0, 6, 0, 4), Visibility = Visibility.Collapsed, Child = peerPanel };
+        peerBar = new Border { Background = Mint, CornerRadius = new CornerRadius(12), Padding = new Thickness(10, 6, 6, 6), Margin = new Thickness(0, 8, 0, 0), Visibility = Visibility.Collapsed, Child = peerPanel };
         send.Children.Add(peerBar);
 
-        var clipSync = new CheckBox { Content = "Auto-sync clipboard (copy here, paste on phone)", IsChecked = autoClipEnabled, Foreground = Ink, Margin = new Thickness(0, 4, 0, 2) };
-        clipSync.Click += (_, _) =>
+        send.Children.Add(Text("Drop files or folders anywhere here · or right-click → Send to phone", 11, Mute));
+        outWrap = new Border
         {
-            autoClipEnabled = clipSync.IsChecked == true;
-            try { File.WriteAllText(autoClipPath, autoClipEnabled ? "1" : "0"); } catch { }
-            status.Text = autoClipEnabled ? "✔ Auto clipboard sync on" : "Auto clipboard sync off";
+            Margin = new Thickness(0, 6, 0, 0), Visibility = Visibility.Collapsed,
+            Child = new ScrollViewer { Content = outList, MaxHeight = 100, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }
         };
-        send.Children.Add(clipSync);
-
-        send.Children.Add(Text("Or drop files/folders here, or right-click any file → Send to phone.", 11, Mute));
-        send.Children.Add(new ScrollViewer { Content = outList, MaxHeight = 110, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        send.Children.Add(outWrap);
         var sendCard = Raised(send, Card, 22, 14);
         DockPanel.SetDock(sendCard, Dock.Top);
         right.Children.Add(sendCard);
@@ -278,16 +354,22 @@ public class MainWindow : Window
             EnqueuePaths(paths, showWindowIfOffline: false);
         };
 
-        var head = new DockPanel();
-        var open = Pill("Open Received folder", Coral, Brushes.White, () => Process.Start("explorer.exe", $"\"{core.Received}\""));
+        var head = new DockPanel { Margin = new Thickness(8, 8, 8, 4) };
+        var open = Pill("📂 Open folder", Coral, Brushes.White, () => Process.Start("explorer.exe", $"\"{core.Received}\""));
         DockPanel.SetDock(open, Dock.Right);
         head.Children.Add(open);
-        head.Children.Add(Text("Received", 24, Ink, FontWeights.Black));
+        head.Children.Add(Text("Received", 22, Ink, FontWeights.Black));
         DockPanel.SetDock(head, Dock.Top);
         right.Children.Add(head);
-        progress = Text("", 13, Coral, FontWeights.Bold);
-        DockPanel.SetDock(progress, Dock.Top);
-        right.Children.Add(progress);
+
+        progress = Text("", 12, Coral, FontWeights.Bold);
+        progressBar = new Border
+        {
+            Background = Sun, CornerRadius = new CornerRadius(12), Padding = new Thickness(12, 6, 12, 6),
+            Margin = new Thickness(6, 0, 6, 4), Visibility = Visibility.Collapsed, Child = progress
+        };
+        DockPanel.SetDock(progressBar, Dock.Top);
+        right.Children.Add(progressBar);
         right.Children.Add(new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
         Grid.SetColumn(right, 1);
         grid.Children.Add(right);
@@ -597,12 +679,57 @@ public class MainWindow : Window
         catch (Exception e) { status.Text = "Send failed: " + e.Message; }
     }
 
+    void SetStatus(string msg) => status.Text = msg;
+
+    void SelectLeftTab(int idx)
+    {
+        bool isPair = idx == 0;
+        pairTab.Visibility = isPair ? Visibility.Visible : Visibility.Collapsed;
+        settingsTab.Visibility = isPair ? Visibility.Collapsed : Visibility.Visible;
+        StyleTab(pairTabBtn, isPair);
+        StyleTab(settingsTabBtn, !isPair);
+    }
+
+    static void StyleTab(Button btn, bool active)
+    {
+        btn.Background = active ? Teal : Brushes.Transparent;
+        btn.Foreground = active ? Brushes.White : Ink;
+    }
+
+    void SetCloudRelay(bool on)
+    {
+        cloudRelayEnabled = on;
+        try { File.WriteAllText(cloudRelayPath, on ? "1" : "0"); } catch { }
+        if (relayCheck != null) relayCheck.IsChecked = on;
+        if (relayQuickBtn != null)
+        {
+            relayQuickBtn.Content = on ? "☁ Relay: ON" : "☁ Relay: OFF";
+            relayQuickBtn.Background = on ? Teal : Peach;
+            relayQuickBtn.Foreground = on ? Brushes.White : Ink;
+        }
+        relay.SetEnabled(on, () => IsVisible);
+        SetStatus(on ? "✔ Encrypted relay on (AES-256-GCM)" : "Cloud relay off");
+    }
+
+    void SetAutoClip(bool on)
+    {
+        autoClipEnabled = on;
+        try { File.WriteAllText(autoClipPath, on ? "1" : "0"); } catch { }
+        SetStatus(on ? "✔ Auto clipboard sync on" : "Auto clipboard sync off");
+    }
+
+    static Border SoftSection(UIElement child, Brush bg, double radius, double pad) => new()
+    {
+        Background = bg, CornerRadius = new CornerRadius(radius), Padding = new Thickness(pad),
+        Margin = new Thickness(0, 4, 0, 6), Child = child
+    };
+
     void UpdateTrustedCount()
     {
         var n = core.Trust.Snapshot().Count;
         if (n == shownTrusted) return;
         shownTrusted = n;
-        trustedBtn.Content = $"Trusted devices ({n})";
+        trustedBtn.Content = $"Manage trusted ({n})";
     }
 
     void ShowTrustedDevices()
@@ -645,7 +772,9 @@ public class MainWindow : Window
     {
         shownOut = core.Outbox.Version;
         outList.Children.Clear();
-        foreach (var item in core.Outbox.Snapshot().Take(20))
+        var items = core.Outbox.Snapshot().Take(20).ToList();
+        outWrap.Visibility = items.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var item in items)
         {
             var row = new DockPanel();
             var remove = Pill("✕", Card, Mute, () => core.Outbox.Remove(item.Id));
@@ -695,12 +824,20 @@ public class MainWindow : Window
     void Tick()
     {
         if (!IsVisible) return;
-        progress.Text = string.Join("\n", core.Active.Values.Select(p =>
+        var activeText = string.Join("\n", core.Active.Values.Select(p =>
         {
             var arrow = p.Name.StartsWith("⬆") ? "" : "⬇ ";
             return $"{arrow}{(p.Name.Length > 45 ? p.Name[..45] + "…" : p.Name)}   {Size(p.Done)}" + (p.Total > 0 ? " / " + Size(p.Total) : "");
         }));
-        phoneState.Text = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(6) ? "● Phone is online" : (UsbBridge.Connected ? "🔌 USB cable ready" : "Phone app is closed");
+        progress.Text = activeText;
+        progressBar.Visibility = string.IsNullOrEmpty(activeText) ? Visibility.Collapsed : Visibility.Visible;
+
+        bool phoneOnline = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(6);
+        if (phoneOnline) { phoneState.Text = "● Online"; phoneBadge.Background = Mint; }
+        else if (UsbBridge.Connected) { phoneState.Text = "🔌 USB ready"; phoneBadge.Background = Sun; }
+        else if (cloudRelayEnabled) { phoneState.Text = "☁ Relay ready"; phoneBadge.Background = Sun; }
+        else { phoneState.Text = "Offline"; phoneBadge.Background = Peach; }
+
         core.Outbox.Snapshot(); // drops old entries
         if (shownOut != core.Outbox.Version) DrawOut();
         if (shownVersion != core.Ledger.Version) DrawList();
@@ -748,6 +885,10 @@ public class MainWindow : Window
             var title = item.Name ?? item.Text.Replace('\n', ' ').Replace('\r', ' ');
             var (badge, tint) = item.Kind switch { "link" => ("LINK", Mint), "text" => ("TEXT", Sun), _ => ("FILE", Peach) };
             var top = new DockPanel();
+            var del = Pill("✕", Back, Mute, () => core.Ledger.Forget(item.Id));
+            del.Margin = new Thickness(6, 0, 0, 0);
+            DockPanel.SetDock(del, Dock.Right);
+            top.Children.Add(del);
             var chip = new Border { Background = tint, CornerRadius = new CornerRadius(9), Padding = new Thickness(8, 2, 8, 2), Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center, Child = Text(badge, 10, Ink, FontWeights.Black) };
             top.Children.Add(chip);
             var name = Text(title.Length > 200 ? title[..200] : title, 14, Ink, FontWeights.Bold);
@@ -762,17 +903,16 @@ public class MainWindow : Window
 
             var row = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
             var path = item.Kind == "file" ? core.Ledger.PathOf(item) : null;
-            if (item.Kind == "link") row.Children.Add(Pill("Open in browser", Teal, Brushes.White, () => OpenLink(item.Text)));
+            if (item.Kind == "link") row.Children.Add(Pill("Open", Teal, Brushes.White, () => OpenLink(item.Text)));
             if (item.Kind != "file") row.Children.Add(Pill("Copy", Peach, Ink, () => Copy(() => Clipboard.SetDataObject(item.Text, true))));
             else if (item.State is "ok" or "kept" && File.Exists(path))
             {
                 // selects the file in Explorer; never opens it
-                row.Children.Add(Pill("Show in folder", Teal, Brushes.White, () => Process.Start("explorer.exe", $"/select,\"{path}\"")));
+                row.Children.Add(Pill("Folder", Teal, Brushes.White, () => Process.Start("explorer.exe", $"/select,\"{path}\"")));
                 row.Children.Add(Pill("Copy file", Peach, Ink, () => Copy(() => Clipboard.SetFileDropList(new System.Collections.Specialized.StringCollection { path }))));
             }
-            if (ticking) row.Children.Add(Pill("Remove timer", Sun, Ink, () => core.Ledger.CancelTimer(item.Id)));
-            row.Children.Add(Pill("Remove from list", Card, Mute, () => core.Ledger.Forget(item.Id)));
-            body.Children.Add(row);
+            if (ticking) row.Children.Add(Pill("Keep file", Sun, Ink, () => core.Ledger.CancelTimer(item.Id)));
+            if (row.Children.Count > 0) body.Children.Add(row);
 
             var card = Raised(body, Card, 22, 14);
             if (item.Kind == "file" && File.Exists(path)) // drag the card into any folder or app
@@ -808,7 +948,7 @@ public class MainWindow : Window
     {
         var border = new FrameworkElementFactory(typeof(Border), "b");
         border.SetValue(Border.CornerRadiusProperty, new CornerRadius(15));
-        border.SetValue(Border.BackgroundProperty, back);
+        border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
         border.SetValue(Border.PaddingProperty, new Thickness(14, 6, 14, 7));
         var content = new FrameworkElementFactory(typeof(ContentPresenter));
         content.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Center);
@@ -817,7 +957,7 @@ public class MainWindow : Window
         var hover = new Trigger { Property = IsMouseOverProperty, Value = true };
         hover.Setters.Add(new Setter(OpacityProperty, 0.82, "b"));
         template.Triggers.Add(hover);
-        var button = new Button { Content = text, Foreground = ink, Template = template, FontWeight = FontWeights.Bold, FontSize = 12, Margin = new Thickness(0, 2, 8, 2), Cursor = Cursors.Hand };
+        var button = new Button { Content = text, Background = back, Foreground = ink, Template = template, FontWeight = FontWeights.Bold, FontSize = 12, Margin = new Thickness(0, 2, 8, 2), Cursor = Cursors.Hand };
         button.Click += (_, _) => click();
         return button;
     }
