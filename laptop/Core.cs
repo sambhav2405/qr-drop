@@ -145,8 +145,12 @@ public class Ledger
 
     static ulong FileIdOf(string file)
     {
+#if WINDOWS
         using var h = File.OpenHandle(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         return GetFileInformationByHandle(h, out var i) ? ((ulong)i.IndexHigh << 32) | i.IndexLow : 0;
+#else
+        return 0;
+#endif
     }
 }
 
@@ -245,9 +249,16 @@ public class Core
         {
             try
             {
+#if WINDOWS
                 var raw = ProtectedData.Unprotect(File.ReadAllBytes(file), Encoding.UTF8.GetBytes("QRDrop.Relay.v1"), DataProtectionScope.CurrentUser);
-                RelaySecret = Convert.ToBase64String(raw).Replace('+', '-').Replace('/', '_').TrimEnd('=');
-                return;
+#else
+                var raw = File.ReadAllBytes(file);
+#endif
+                if (raw.Length >= 16)
+                {
+                    RelaySecret = Convert.ToBase64String(raw).Replace('+', '-').Replace('/', '_').TrimEnd('=');
+                    return;
+                }
             }
             catch { }
         }
@@ -260,8 +271,15 @@ public class Core
         RelaySecret = Convert.ToBase64String(bytes).Replace('+', '-').Replace('/', '_').TrimEnd('=');
         try
         {
+            var file = Path.Combine(Data, "relay.dat");
+#if WINDOWS
             var prot = ProtectedData.Protect(bytes, Encoding.UTF8.GetBytes("QRDrop.Relay.v1"), DataProtectionScope.CurrentUser);
-            File.WriteAllBytes(Path.Combine(Data, "relay.dat"), prot);
+            File.WriteAllBytes(file, prot);
+#else
+            File.WriteAllBytes(file, bytes);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+#endif
         }
         catch { }
     }
@@ -288,11 +306,42 @@ public class Core
             .Where(a => a.AddressFamily == AddressFamily.InterNetwork && !a.ToString().StartsWith("169.254."))
             .Select(a => a.ToString()).Distinct().ToList();
 
+    public const string WebBase = "https://sambhav2405.github.io/qr-drop/";
+    static readonly ConcurrentDictionary<string, string> shortCache = new();
+    static readonly System.Net.Http.HttpClient shortHttp = new() { Timeout = TimeSpan.FromSeconds(6) };
+
     public string QrText()
     {
         var ips = LocalIps();
         if (UsbBridge.Connected && !ips.Contains("127.0.0.1")) ips.Add("127.0.0.1");
-        return $"qrdrop://c?h={string.Join(",", ips)}&p={Port}&t={Session.Get()}&f={fingerprint}&r={RelaySecret}&n={Uri.EscapeDataString(Environment.MachineName)}";
+        return $"{WebBase}#h={string.Join(",", ips)}&p={Port}&t={Session.Get()}&f={fingerprint}&r={RelaySecret}&n={Uri.EscapeDataString(Environment.MachineName)}";
+    }
+
+    public string WebShareUrl() =>
+        $"{WebBase}#f={fingerprint}&r={RelaySecret}&n={Uri.EscapeDataString(Environment.MachineName)}";
+
+    public static async Task<string> ShortenUrlAsync(string longUrl)
+    {
+        if (string.IsNullOrWhiteSpace(longUrl)) return "";
+        if (shortCache.TryGetValue(longUrl, out var cached)) return cached;
+        foreach (var api in new[]
+        {
+            $"https://tinyurl.com/api-create.php?url={Uri.EscapeDataString(longUrl)}",
+            $"https://clck.ru/--?url={Uri.EscapeDataString(longUrl)}"
+        })
+        {
+            try
+            {
+                var res = (await shortHttp.GetStringAsync(api)).Trim();
+                if (res.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                {
+                    shortCache[longUrl] = res;
+                    return res;
+                }
+            }
+            catch { }
+        }
+        return longUrl;
     }
 
     public static List<string> SafeRelParts(string rel, string fallbackName)
@@ -574,7 +623,8 @@ public class Core
             File.Move(partFile, final);
         }
         // mark as downloaded, so Windows warns before running it
-        try { File.WriteAllText(final + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n"); } catch (IOException) { }
+        if (OperatingSystem.IsWindows())
+            try { File.WriteAllText(final + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n"); } catch (IOException) { }
         var item = Ledger.AddFile(final, ttl, displayRel);
         if (!string.IsNullOrEmpty(locationBatch))
             lock (nameGate) // several files sent together: copy all their locations

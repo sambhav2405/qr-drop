@@ -20,6 +20,13 @@ class DropTest {
         val t = TrustedLaptop(listOf("192.168.1.5"), 47821, fp, "MyPC", "key123", 999L, "rel999")
         val parsed = TrustedLaptop.fromJson(JSONObject(t.toJson().toString()))
         assertEquals(t, parsed)
+
+        val webQr = Laptop.parse("https://sambhav2405.github.io/qr-drop/#h=192.168.1.5,127.0.0.1&p=47821&t=tok123&f=$fp&r=rel999&n=MacBook")!!
+        assertEquals(listOf("192.168.1.5", "127.0.0.1"), webQr.hosts)
+        assertEquals(47821, webQr.port)
+        assertEquals("tok123", webQr.token)
+        assertEquals("MacBook", webQr.name)
+        assertEquals("rel999", webQr.relay)
     }
 
     @Test fun hmacVector() {

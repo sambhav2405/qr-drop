@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>QR Drop — Instant Share Across Phone, Laptop &amp; Web</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='18' fill='%23F2674A'/><rect x='14' y='14' width='14' height='14' rx='3' fill='%23fff'/><rect x='36' y='14' width='14' height='14' rx='3' fill='%23fff'/><rect x='14' y='36' width='14' height='14' rx='3' fill='%23fff'/><rect x='36' y='36' width='14' height='14' rx='4' fill='%23CDF3E9'/></svg>">
+<style>
+:root{
+  --back:#FFEEDE;--card:#FFF8F1;--ink:#4A2A22;--mute:#8A6A5E;
+  --coral:#F2674A;--teal:#22B59A;--mint:#CDF3E9;--peach:#FFDACE;--sun:#FFE3A3;
+  --shadow:0 10px 26px rgba(178,92,66,.16),inset 0 2px 0 rgba(255,255,255,.85);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font:15px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif;background:radial-gradient(900px 540px at 90% -5%,#FFD8C9,transparent 65%),radial-gradient(700px 520px at 0% 100%,#D5F7ED,transparent 65%),var(--back);color:var(--ink);min-height:100vh;padding:18px}
+.shell{max-width:1040px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+.topbar{background:var(--card);border-radius:24px;padding:14px 20px;box-shadow:var(--shadow);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{width:40px;height:40px;border-radius:14px;background:linear-gradient(135deg,#FF7A5E,#E65033);display:grid;place-items:center;color:#fff;font-weight:900;font-size:18px;box-shadow:0 6px 14px rgba(242,103,74,.32)}
+.brand h1{font-size:22px;font-weight:900;color:var(--coral);line-height:1.1}
+.brand small{display:block;font-size:12px;color:var(--mute);font-weight:600}
+.badge{padding:7px 14px;border-radius:999px;font-size:12.5px;font-weight:800;background:var(--peach);color:var(--ink);display:inline-flex;align-items:center;gap:7px}
+.badge.ok{background:var(--mint);color:#114E40}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--coral)}
+.badge.ok .dot{background:var(--teal)}
+
+.grid{display:grid;grid-template-columns:360px 1fr;gap:16px;align-items:start}
+@media(max-width:860px){.grid{grid-template-columns:1fr}}
+.card{background:var(--card);border-radius:26px;padding:18px;box-shadow:var(--shadow)}
+.card h2{font-size:17px;font-weight:900;margin-bottom:4px}
+.sub{font-size:12.5px;color:var(--mute);margin-bottom:12px}
+
+.btn{border:0;border-radius:999px;padding:10px 16px;font:800 13px/1.1 inherit;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;transition:transform .12s,opacity .15s;text-decoration:none}
+.btn:hover{opacity:.88;transform:translateY(-1px)}
+.btn:active{transform:translateY(1px)}
+.btn.coral{background:var(--coral);color:#fff}
+.btn.teal{background:var(--teal);color:#fff}
+.btn.sun{background:var(--sun);color:var(--ink)}
+.btn.mint{background:var(--mint);color:#114E40}
+.btn.peach{background:var(--peach);color:var(--ink)}
+.btn.soft{background:var(--back);color:var(--ink)}
+.btn.sm{padding:7px 12px;font-size:12px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+
+.qrbox{background:#fff;border-radius:20px;padding:14px;display:grid;place-items:center;margin:10px auto;max-width:230px;box-shadow:inset 0 0 0 1px rgba(74,42,34,.08)}
+.qrbox canvas,.qrbox svg,.qrbox img{max-width:190px;max-height:190px;display:block}
+.linkbox{background:var(--back);border-radius:16px;padding:10px 12px;margin-top:10px;display:flex;flex-direction:column;gap:8px}
+.linkrow{display:flex;gap:6px;align-items:center}
+.linkrow input{flex:1;min-width:0;border:1px solid rgba(74,42,34,.14);background:#fff;border-radius:10px;padding:7px 10px;font:600 12px monospace;color:var(--ink)}
+
+textarea{width:100%;min-height:84px;border:1.5px solid rgba(74,42,34,.12);border-radius:16px;padding:12px;font:14px/1.4 inherit;color:var(--ink);background:#fff;resize:vertical;outline:none}
+textarea:focus{border-color:var(--teal)}
+.dropzone{margin-top:12px;border:2px dashed rgba(34,181,154,.55);background:rgba(205,243,233,.32);border-radius:20px;padding:20px 14px;text-align:center;cursor:pointer;transition:background .15s,border-color .15s}
+.dropzone.drag{background:rgba(205,243,233,.75);border-color:var(--teal)}
+.dropzone b{display:block;font-size:15px;color:#114E40}
+.dropzone span{font-size:12px;color:var(--mute)}
+.toast{margin-top:10px;padding:10px 14px;border-radius:14px;background:var(--mint);color:#114E40;font-weight:700;font-size:13px;display:none}
+.toast.show{display:block}
+
+.feed{display:flex;flex-direction:column;gap:10px;margin-top:10px}
+.item{background:var(--back);border-radius:18px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.itemtop{display:flex;align-items:center;gap:8px;justify-content:space-between}
+.chip{font-size:10.5px;font-weight:900;padding:3px 9px;border-radius:99px;background:var(--sun);color:var(--ink);text-transform:uppercase}
+.chip.file{background:var(--peach)}.chip.link{background:var(--mint);color:#114E40}
+.itemtitle{font-weight:800;font-size:14px;word-break:break-word;flex:1}
+.itemmeta{font-size:11.5px;color:var(--mute)}
+.empty{text-align:center;padding:28px 14px;color:var(--mute);font-weight:600}
+.downloads{background:var(--card);border-radius:22px;padding:14px 18px;box-shadow:var(--shadow);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:13px}
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="topbar">
+    <div class="brand">
+      <div class="logo">QR</div>
+      <div>
+        <h1>QR Drop Web</h1>
+        <small>iPhone, Android, Tablet, MacBook, Linux &amp; Windows • Zero-install E2EE</small>
+      </div>
+    </div>
+    <div id="connBadge" class="badge"><span class="dot"></span><span id="connText">Not linked yet</span></div>
+  </div>
+
+  <div class="grid">
+    <!-- LEFT: Pair / Create Room / Links -->
+    <div class="card">
+      <h2 id="pairTitle">Connect &amp; Share Link</h2>
+      <p id="pairSub" class="sub">Scan QR from desktop, paste a link, or start a Web Room for browser-to-browser drop.</p>
+
+      <div class="row" style="margin-bottom:8px">
+        <button class="btn coral sm" id="btnNewRoom">✨ Create Web Room</button>
+        <button class="btn soft sm" id="btnCopyRoomQr" style="display:none">📋 Copy Link</button>
+      </div>
+
+      <div id="qrWrap" class="qrbox" style="display:none"></div>
+
+      <div class="linkbox">
+        <div style="font-size:11px;font-weight:800;color:var(--mute)">PASTE OR SHARE LINK</div>
+        <div class="linkrow">
+          <input id="linkInput" placeholder="Paste qrdrop link / https://sambhav2405.github.io/qr-drop/#...">
+          <button class="btn teal sm" id="btnJoinLink">Connect</button>
+        </div>
+        <div id="shareLinksArea" style="display:none;flex-direction:column;gap:6px">
+          <div class="linkrow">
+            <input id="longUrlOut" readonly aria-label="Long share link">
+            <button class="btn sun sm" id="btnCopyLong">Copy Long</button>
+          </div>
+          <div class="linkrow">
+            <input id="shortUrlOut" readonly placeholder="Short link generating…" aria-label="Short share link">
+            <button class="btn mint sm" id="btnMakeShort">Shorten</button>
+            <button class="btn peach sm" id="btnCopyShort">Copy Short</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="toast" class="toast"></div>
+    </div>
+
+    <!-- RIGHT: Send + Received -->
+    <div style="display:flex;flex-direction:column;gap:16px">
+      <div class="card">
+        <h2>Send Files, Text or Links</h2>
+        <p class="sub">End-to-end encrypted (AES-256-GCM). Works across iPhone Safari, Android, Tablet, Mac, Linux &amp; Windows (≤ 12 MB on relay, unlimited on same-Wi-Fi LAN).</p>
+
+        <textarea id="txtMsg" placeholder="Paste any text or link here…"></textarea>
+        <div class="row" style="margin-top:10px">
+          <button class="btn teal" id="btnSendText">⬆ Send Text / Link</button>
+          <button class="btn sun" id="btnPickFiles">📄 Choose Files</button>
+          <input type="file" id="fileInput" multiple hidden>
+        </div>
+
+        <div id="dropzone" class="dropzone">
+          <b>Drop files or photos anywhere here</b>
+          <span>Or tap “Choose Files” above — sends immediately once linked</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px">
+          <h2 style="margin:0">Received</h2>
+          <button class="btn soft sm" id="btnRefresh">↻ Check now</button>
+        </div>
+        <div id="feed" class="feed">
+          <div class="empty">Nothing received yet. Connected devices will drop files and text right here.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="downloads">
+    <b>Get Native QR Drop Apps:</b>
+    <div class="row">
+      <a class="btn coral sm" href="https://github.com/sambhav2405/qr-drop/releases/latest/download/QRDrop.apk">Android APK</a>
+      <a class="btn sun sm" href="https://github.com/sambhav2405/qr-drop/releases/latest/download/QRDrop-Setup.exe">Windows EXE</a>
+      <a class="btn mint sm" href="https://github.com/sambhav2405/qr-drop/releases/latest">MacBook &amp; Linux</a>
+      <a class="btn soft sm" href="https://sambhav2405.github.io/apps/">All 6 Apps (Pitara)</a>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+<script>
+(() => {
+  const RELAY_BASE = "https://ntfy.sh";
+  const MAX_RELAY = 12 * 1024 * 1024;
+  const $ = id => document.getElementById(id);
+
+  // If served directly from desktop LAN host (e.g. http://192.168.1.5:47822), local API endpoints work too!
+  const IS_LOCAL_HOST = location.protocol === "http:" && /^(\d+\.|localhost|127\.)/.test(location.hostname);
+
+  const state = {
+    fp: "",
+    relay: "",
+    name: "",
+    role: "client", // 'client' polls down & sends to up; 'host' polls up & sends to down
+    lastMsgId: "all",
+    seen: new Set(),
+    pollTimer: null
+  };
+
+  function toast(msg, isErr = false) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.style.background = isErr ? "#FFDACE" : "#CDF3E9";
+    el.style.color = isErr ? "#7A281A" : "#114E40";
+    el.classList.add("show");
+  }
+
+  function hex(buf) {
+    return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function sha256Bytes(str) {
+    return await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+  }
+
+  async function derive(fp, secret) {
+    const up = "qd1_" + hex(await sha256Bytes(`up|${fp}|${secret}`)).slice(0, 32);
+    const down = "qd1_" + hex(await sha256Bytes(`down|${fp}|${secret}`)).slice(0, 32);
+    const rawKey = await sha256Bytes(`key|${fp}|${secret}`);
+    const key = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt", "decrypt"]);
+    return { up, down, key };
+  }
+
+  async function encryptFrame(key, kind, name, payloadBytes) {
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(12))).map(b => b.toString(16).padStart(2, "0")).join("");
+    const metaBytes = new TextEncoder().encode(JSON.stringify({ kind, name: name || "", ttl: 0, id }));
+    const plain = new Uint8Array(4 + metaBytes.length + payloadBytes.length);
+    new DataView(plain.buffer).setUint32(0, metaBytes.length, false);
+    plain.set(metaBytes, 4);
+    plain.set(payloadBytes, 4 + metaBytes.length);
+
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain));
+    const frame = new Uint8Array(1 + 12 + sealed.length);
+    frame[0] = 1;
+    frame.set(iv, 1);
+    frame.set(sealed, 13);
+    return frame;
+  }
+
+  async function decryptFrame(key, frameBytes) {
+    if (!frameBytes || frameBytes.length < 33 || frameBytes[0] !== 1) return null;
+    try {
+      const iv = frameBytes.slice(1, 13);
+      const sealed = frameBytes.slice(13);
+      const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, sealed);
+      const plain = new Uint8Array(plainBuf);
+      if (plain.length < 4) return null;
+      const metaLen = new DataView(plain.buffer).getUint32(0, false);
+      if (metaLen <= 0 || 4 + metaLen > plain.length) return null;
+      const meta = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + metaLen)));
+      return {
+        kind: meta.kind || "file",
+        name: meta.name || "file",
+        id: meta.id || "",
+        payload: plain.slice(4 + metaLen)
+      };
+    } catch { return null; }
+  }
+
+  function parseParams(raw) {
+    if (!raw) return null;
+    const s = raw.trim();
+    const fragIdx = s.indexOf("#");
+    const qIdx = s.indexOf("?");
+    const qs = fragIdx >= 0 ? s.slice(fragIdx + 1) : (qIdx >= 0 ? s.slice(qIdx + 1) : s);
+    const p = new URLSearchParams(qs);
+    const fp = (p.get("f") || "").toLowerCase();
+    const relay = p.get("r") || "";
+    const name = p.get("n") || "Device";
+    if (!/^[0-9a-f]{64}$/.test(fp) || !relay) return null;
+    return { fp, relay, name };
+  }
+
+  function renderQr(url) {
+    const wrap = $("qrWrap");
+    if (typeof qrcode !== "function") { wrap.style.display = "none"; return; }
+    try {
+      const q = qrcode(0, "M");
+      q.addData(url);
+      q.make();
+      wrap.innerHTML = q.createSvgTag({ cellSize: 5, margin: 2 });
+      wrap.style.display = "grid";
+    } catch { wrap.style.display = "none"; }
+  }
+
+  async function makeShortUrl(longUrl) {
+    $("shortUrlOut").value = "Generating short link…";
+    if (IS_LOCAL_HOST) {
+      try {
+        const lr = await fetch(`/api/shorten?url=${encodeURIComponent(longUrl)}`);
+        if (lr.ok) {
+          const s = (await lr.text()).trim();
+          if (s.startsWith("http")) { $("shortUrlOut").value = s; return s; }
+        }
+      } catch {}
+    }
+    try {
+      const res = await fetch(`https://clck.ru/--?url=${encodeURIComponent(longUrl)}`);
+      if (res.ok) {
+        const s = (await res.text()).trim();
+        if (s.startsWith("http")) { $("shortUrlOut").value = s; return s; }
+      }
+    } catch {}
+    $("shortUrlOut").value = longUrl;
+    return longUrl;
+  }
+
+  function applySession(fp, relay, name, role) {
+    state.fp = fp;
+    state.relay = relay;
+    state.name = name || "Laptop";
+    state.role = role;
+    state.lastMsgId = "all";
+    $("connBadge").classList.add("ok");
+    $("connText").textContent = role === "host" ? `Web Room: ${state.name}` : `Connected · ${state.name}`;
+    const longUrl = `${location.origin}${location.pathname}#f=${fp}&r=${encodeURIComponent(relay)}&n=${encodeURIComponent(state.name)}`;
+    $("longUrlOut").value = longUrl;
+    $("shareLinksArea").style.display = "flex";
+    $("btnCopyRoomQr").style.display = "inline-flex";
+    renderQr(longUrl);
+    if (role === "host") makeShortUrl(longUrl);
+    toast(role === "host" ? "✔ Web Room ready — share QR or Short Link!" : `✔ Linked to ${state.name}`);
+    startPolling();
+  }
+
+  function randHex(len) {
+    return Array.from(crypto.getRandomValues(new Uint8Array(len / 2))).map(b => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function randSecret() {
+    const b = crypto.getRandomValues(new Uint8Array(18));
+    return btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  $("btnNewRoom").onclick = () => {
+    const fp = randHex(64);
+    const relay = randSecret();
+    applySession(fp, relay, "Web Room", "host");
+  };
+
+  $("btnJoinLink").onclick = () => {
+    const parsed = parseParams($("linkInput").value);
+    if (!parsed) { toast("Invalid QR Drop link (missing relay key)", true); return; }
+    applySession(parsed.fp, parsed.relay, parsed.name, "client");
+  };
+
+  $("btnMakeShort").onclick = () => { if ($("longUrlOut").value) makeShortUrl($("longUrlOut").value); };
+  $("btnCopyLong").onclick = async () => { await navigator.clipboard.writeText($("longUrlOut").value); toast("✔ Long link copied"); };
+  $("btnCopyShort").onclick = async () => { await navigator.clipboard.writeText($("shortUrlOut").value); toast("✔ Short link copied"); };
+  $("btnCopyRoomQr").onclick = async () => { await navigator.clipboard.writeText($("shortUrlOut").value.startsWith("http") ? $("shortUrlOut").value : $("longUrlOut").value); toast("✔ Share link copied"); };
+
+  async function sendPayload(kind, name, bytes) {
+    if (IS_LOCAL_HOST) {
+      try {
+        const ep = kind === "text" ? "/api/text" : `/api/upload?name=${encodeURIComponent(name)}`;
+        const r = await fetch(ep, { method: "POST", body: bytes });
+        if (r.ok) { toast(`✔ ${kind === "text" ? "Text" : name} sent over local Wi-Fi!`); return; }
+      } catch {}
+    }
+    if (!state.fp || !state.relay) { toast("Connect or Create a Web Room first", true); return; }
+    if (bytes.length > MAX_RELAY) { toast(`Over 12 MB — open local Wi-Fi link on desktop for big files`, true); return; }
+
+    toast(`Encrypting & sending ${kind === "text" ? "text" : name}…`);
+    const { up, down, key } = await derive(state.fp, state.relay);
+    const sendTopic = state.role === "host" ? down : up;
+    const frame = await encryptFrame(key, kind, name, bytes);
+    const res = await fetch(`${RELAY_BASE}/${sendTopic}?filename=d.bin`, { method: "PUT", body: frame });
+    if (!res.ok) throw new Error(`Relay failed (${res.status})`);
+    toast(`✔ ${kind === "text" ? "Sent text/link" : name + " sent"} (E2EE)`);
+  }
+
+  $("btnSendText").onclick = async () => {
+    const t = $("txtMsg").value.trim();
+    if (!t) { toast("Enter text or link first", true); return; }
+    try {
+      await sendPayload("text", "", new TextEncoder().encode(t));
+      $("txtMsg").value = "";
+    } catch (e) { toast(e.message, true); }
+  };
+
+  async function handleFiles(fileList) {
+    for (const file of fileList) {
+      try {
+        const buf = new Uint8Array(await file.arrayBuffer());
+        await sendPayload("file", file.name, buf);
+      } catch (e) { toast(e.message, true); }
+    }
+  }
+
+  $("btnPickFiles").onclick = () => $("fileInput").click();
+  $("fileInput").onchange = e => { handleFiles(e.target.files); e.target.value = ""; };
+  const dz = $("dropzone");
+  dz.onclick = () => $("fileInput").click();
+  dz.ondragover = e => { e.preventDefault(); dz.classList.add("drag"); };
+  dz.ondragleave = () => dz.classList.remove("drag");
+  dz.ondrop = e => { e.preventDefault(); dz.classList.remove("drag"); handleFiles(e.dataTransfer.files); };
+
+  function pushItem(kind, name, payload) {
+    const feed = $("feed");
+    const empty = feed.querySelector(".empty");
+    if (empty) empty.remove();
+
+    const card = document.createElement("div");
+    card.className = "item";
+    const isLink = kind === "text" && /^https?:\/\/\S+$/i.test(name);
+    const chipCls = kind === "file" ? "file" : (isLink ? "link" : "");
+    const chipTxt = kind === "file" ? "FILE" : (isLink ? "LINK" : "TEXT");
+
+    const top = document.createElement("div");
+    top.className = "itemtop";
+    top.innerHTML = `<span class="chip ${chipCls}">${chipTxt}</span><span class="itemtitle"></span>`;
+    top.querySelector(".itemtitle").textContent = kind === "file" ? name : name;
+
+    const meta = document.createElement("div");
+    meta.className = "itemmeta";
+    meta.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + (kind === "file" ? ` · ${(payload.length / 1024).toFixed(1)} KB` : "");
+
+    const actions = document.createElement("div");
+    actions.className = "row";
+    if (kind === "file") {
+      const url = URL.createObjectURL(new Blob([payload]));
+      const a = document.createElement("a");
+      a.className = "btn teal sm"; a.href = url; a.download = name; a.textContent = "⬇ Save";
+      actions.appendChild(a);
+    } else {
+      if (isLink) {
+        const a = document.createElement("a");
+        a.className = "btn teal sm"; a.href = name; a.target = "_blank"; a.rel = "noopener"; a.textContent = "Open";
+        actions.appendChild(a);
+      }
+      const cp = document.createElement("button");
+      cp.className = "btn peach sm"; cp.textContent = "Copy";
+      cp.onclick = async () => { await navigator.clipboard.writeText(name); toast("✔ Copied"); };
+      actions.appendChild(cp);
+    }
+
+    card.append(top, meta, actions);
+    feed.prepend(card);
+  }
+
+  async function pollOnce() {
+    if (IS_LOCAL_HOST) {
+      try {
+        const r = await fetch("/api/info");
+        if (r.ok) {
+          const info = await r.json();
+          if (!state.fp && info.fingerprint && info.relay) applySession(info.fingerprint, info.relay, info.name, "host");
+        }
+      } catch {}
+    }
+    if (!state.fp || !state.relay) return;
+    try {
+      const { up, down, key } = await derive(state.fp, state.relay);
+      const recvTopic = state.role === "host" ? up : down;
+      const res = await fetch(`${RELAY_BASE}/${recvTopic}/json?poll=1&since=${encodeURIComponent(state.lastMsgId)}`);
+      if (!res.ok) return;
+      const txt = await res.text();
+      for (const line of txt.split("\n")) {
+        if (!line.trim()) continue;
+        let obj; try { obj = JSON.parse(line); } catch { continue; }
+        if (obj.id) state.lastMsgId = obj.id;
+        if (obj.event !== "message" || !obj.attachment?.url) continue;
+        const binRes = await fetch(obj.attachment.url);
+        if (!binRes.ok) continue;
+        const frame = new Uint8Array(await binRes.arrayBuffer());
+        const dec = await decryptFrame(key, frame);
+        if (!dec || (dec.id && state.seen.has(dec.id))) continue;
+        if (dec.id) state.seen.add(dec.id);
+        if (dec.kind === "text") {
+          const msg = new TextDecoder().decode(dec.payload);
+          pushItem("text", msg, dec.payload);
+        } else {
+          pushItem("file", dec.name, dec.payload);
+        }
+      }
+    } catch {}
+  }
+
+  function startPolling() {
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    pollOnce();
+    state.pollTimer = setInterval(pollOnce, 4500);
+  }
+
+  $("btnRefresh").onclick = pollOnce;
+
+  // Auto-connect if launched via QR / Share URL
+  const initial = parseParams(location.hash || location.search);
+  if (initial) {
+    applySession(initial.fp, initial.relay, initial.name, "client");
+  } else if (IS_LOCAL_HOST) {
+    pollOnce();
+  }
+})();
+</script>
+</body>
+</html>

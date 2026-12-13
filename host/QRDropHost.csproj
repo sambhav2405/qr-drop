@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Version>2.2</Version>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>QRDrop</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="QRCoder" Version="1.6.0" />
+    <Compile Include="..\laptop\Core.cs" />
+    <Compile Include="..\laptop\Outbox.cs" />
+    <Compile Include="..\laptop\Trust.cs" />
+    <Compile Include="..\laptop\Relay.cs" />
+    <Compile Include="..\laptop\UsbBridge.cs" />
+    <Compile Include="..\laptop\WebHost.cs" />
+  </ItemGroup>
+</Project>

@@ -117,7 +117,7 @@ public static class Setup
     {
         var exe = Environment.ProcessPath;
         Netsh($"advfirewall firewall delete rule name=all program=\"{exe}\"");
-        return Netsh($"advfirewall firewall add rule name=\"QR Drop\" dir=in action=allow program=\"{exe}\" protocol=TCP localport={Core.Port} remoteip=localsubnet profile=any");
+        return Netsh($"advfirewall firewall add rule name=\"QR Drop\" dir=in action=allow program=\"{exe}\" protocol=TCP localport={Core.Port},{WebHost.WebPort} remoteip=localsubnet profile=any");
     }
 
     static int Netsh(string arguments)

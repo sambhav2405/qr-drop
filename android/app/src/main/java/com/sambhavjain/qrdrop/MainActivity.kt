@@ -794,7 +794,7 @@ class MainActivity : ComponentActivity() {
                             Clay(Card) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
-                                        Text("QR Drop v2.1", fontWeight = FontWeight.Bold)
+                                        Text("QR Drop v2.2", fontWeight = FontWeight.Bold)
                                         Text("Check GitHub releases for app updates", fontSize = 12.sp, color = Mute)
                                     }
                                     Pill("Check update", Peach, Ink) { Updater.check(this@MainActivity, "qr-drop", "QRDrop.apk", byHand = true) }

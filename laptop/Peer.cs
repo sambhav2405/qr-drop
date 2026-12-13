@@ -30,8 +30,12 @@ public record PeerTarget(List<string> Hosts, int Port, string Token, string Fing
         try
         {
             var u = new Uri(text.Trim());
-            if (!string.Equals(u.Scheme, "qrdrop", StringComparison.OrdinalIgnoreCase)) return null;
-            var query = u.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
+            bool okScheme = string.Equals(u.Scheme, "qrdrop", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(u.Scheme, "https", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(u.Scheme, "http", StringComparison.OrdinalIgnoreCase);
+            if (!okScheme) return null;
+            var rawParams = !string.IsNullOrEmpty(u.Fragment) ? u.Fragment.TrimStart('#') : u.Query.TrimStart('?');
+            var query = rawParams.Split('&', StringSplitOptions.RemoveEmptyEntries)
                 .Select(p => p.Split('=', 2)).Where(p => p.Length == 2)
                 .ToDictionary(p => p[0], p => Uri.UnescapeDataString(p[1].Replace('+', ' ')));
             var hosts = (query.GetValueOrDefault("h") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)

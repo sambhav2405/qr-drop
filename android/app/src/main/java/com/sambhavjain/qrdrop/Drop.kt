@@ -45,18 +45,25 @@ data class Laptop(val hosts: List<String>, val port: Int, val token: String, val
     companion object {
         private val private4 = Regex("^(10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.|127\\.)[0-9.]+$")
 
-        /** Only local-network addresses are accepted. */
+        /** Accepts qrdrop://c?... or https://...#... web QR links; only local-network addresses or relay keys are kept. */
         fun parse(text: String): Laptop? = runCatching {
             val u = java.net.URI(text.trim())
-            require(u.scheme.equals("qrdrop", ignoreCase = true))
-            val q = (u.rawQuery ?: "").split('&').mapNotNull { part ->
+            val okScheme = u.scheme.equals("qrdrop", ignoreCase = true) ||
+                u.scheme.equals("https", ignoreCase = true) ||
+                u.scheme.equals("http", ignoreCase = true)
+            require(okScheme)
+            val paramStr = u.rawFragment?.takeIf { it.isNotBlank() } ?: u.rawQuery ?: ""
+            val q = paramStr.split('&').mapNotNull { part ->
                 val i = part.indexOf('=')
                 if (i <= 0) null else part.substring(0, i) to java.net.URLDecoder.decode(part.substring(i + 1), "UTF-8")
             }.toMap()
-            val hosts = q["h"]!!.split(",").filter { private4.matches(it) }
+            val hosts = (q["h"] ?: "").split(",").filter { private4.matches(it) }
             val fp = q["f"]!!.lowercase()
-            require(hosts.isNotEmpty() && fp.length == 64)
-            Laptop(hosts, q["p"]!!.toInt(), q["t"]!!, fp, q["n"]?.ifBlank { null } ?: "Laptop", q["r"] ?: "")
+            val relay = q["r"] ?: ""
+            val port = q["p"]?.toIntOrNull() ?: 47821
+            val token = q["t"] ?: ""
+            require(fp.length == 64 && ((hosts.isNotEmpty() && token.isNotEmpty()) || relay.isNotEmpty()))
+            Laptop(hosts, port, token, fp, q["n"]?.ifBlank { null } ?: "Laptop", relay)
         }.getOrNull()
     }
 }

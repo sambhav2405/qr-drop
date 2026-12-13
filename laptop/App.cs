@@ -124,6 +124,8 @@ public class MainWindow : Window
 
     CheckBox relayCheck;
     Button relayQuickBtn;
+    TextBlock shortLinkText;
+    string currentShortUrl = "";
     StackPanel pairTab, settingsTab;
     Button pairTabBtn, settingsTabBtn;
 
@@ -132,6 +134,7 @@ public class MainWindow : Window
     bool cloudRelayEnabled;
     readonly string cloudRelayPath;
     readonly RelayBridge relay;
+    readonly WebHost web;
     readonly DispatcherTimer timer;
     int lastPhoneClipHash;
     int lastAutoSentHash;
@@ -141,7 +144,7 @@ public class MainWindow : Window
     {
         this.core = core;
         Title = "QR Drop";
-        Width = 960; Height = 660; MinWidth = 860; MinHeight = 600;
+        Width = 960; Height = 690; MinWidth = 860; MinHeight = 620;
         Background = Back;
         FontFamily = new FontFamily("Segoe UI");
         Foreground = Ink;
@@ -152,10 +155,13 @@ public class MainWindow : Window
         autoClipPath = Path.Combine(core.Data, "auto-clip");
         autoClipEnabled = !File.Exists(autoClipPath) || File.ReadAllText(autoClipPath).Trim() != "0";
         cloudRelayPath = Path.Combine(core.Data, "cloud-relay");
-        cloudRelayEnabled = File.Exists(cloudRelayPath) && File.ReadAllText(cloudRelayPath).Trim() == "1";
+        cloudRelayEnabled = !File.Exists(cloudRelayPath) || File.ReadAllText(cloudRelayPath).Trim() != "0";
         relay = new RelayBridge(core);
         relay.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
         relay.StatusChanged += msg => Dispatcher.BeginInvoke(() => SetStatus(msg));
+        web = new WebHost(core, relay, () => cloudRelayEnabled, SetCloudRelay);
+        web.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
+        try { web.Start(); } catch { }
 
         var grid = new Grid { Margin = new Thickness(16) };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(345) });
@@ -215,6 +221,48 @@ public class MainWindow : Window
         modeRow.Children.Add(relayQuickBtn);
         modeBox.Children.Add(modeRow);
         pairTab.Children.Add(SoftSection(modeBox, Back, 16, 10));
+
+        // Web Share Link Card (Short Link, Long Link & Local Wi-Fi URL for iPhone / Browser / Google Lens)
+        var webBox = new StackPanel();
+        var webHead = new DockPanel();
+        var openWebBtn = Pill("Open", Teal, Brushes.White, () =>
+        {
+            var u = !string.IsNullOrEmpty(currentShortUrl) ? currentShortUrl : core.QrText();
+            OpenLink(u);
+        });
+        openWebBtn.Padding = new Thickness(0);
+        DockPanel.SetDock(openWebBtn, Dock.Right);
+        webHead.Children.Add(openWebBtn);
+        webHead.Children.Add(Text("🌐 WEB / iPHONE SHARE LINK", 10, Mute, FontWeights.Black));
+        webBox.Children.Add(webHead);
+
+        shortLinkText = Text("Generating short link…", 11.5, Teal, FontWeights.Bold);
+        shortLinkText.TextWrapping = TextWrapping.NoWrap;
+        shortLinkText.TextTrimming = TextTrimming.CharacterEllipsis;
+        shortLinkText.Cursor = Cursors.Hand;
+        shortLinkText.ToolTip = "Click to open in browser";
+        shortLinkText.MouseLeftButtonUp += (_, _) =>
+        {
+            if (currentShortUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)) OpenLink(currentShortUrl);
+        };
+        webBox.Children.Add(shortLinkText);
+
+        var linkBtnRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
+        linkBtnRow.Children.Add(Pill("Copy Short", Mint, Ink, () =>
+        {
+            var u = string.IsNullOrEmpty(currentShortUrl) ? core.QrText() : currentShortUrl;
+            if (Copy(() => Clipboard.SetDataObject(u, true))) SetStatus("✔ Short web link copied");
+        }));
+        linkBtnRow.Children.Add(Pill("Copy Long", Sun, Ink, () =>
+        {
+            if (Copy(() => Clipboard.SetDataObject(core.QrText(), true))) SetStatus("✔ Long web link copied");
+        }));
+        linkBtnRow.Children.Add(Pill("Wi-Fi Web", Peach, Ink, () =>
+        {
+            if (Copy(() => Clipboard.SetDataObject(web.LocalLanUrl(), true))) SetStatus($"✔ Copied {web.LocalLanUrl()}");
+        }));
+        webBox.Children.Add(linkBtnRow);
+        pairTab.Children.Add(SoftSection(webBox, Back, 16, 10));
 
         var peerHint = Pill("💻 Link another laptop →", Card, Mute, () => SelectLeftTab(1));
         peerHint.HorizontalAlignment = HorizontalAlignment.Center;
@@ -382,8 +430,9 @@ public class MainWindow : Window
         };
         tray.ContextMenuStrip.Items.Add("Show QR", null, (_, _) => ShowQr());
         tray.ContextMenuStrip.Items.Add("Received folder", null, (_, _) => Process.Start("explorer.exe", $"\"{core.Received}\""));
+        tray.ContextMenuStrip.Items.Add("Open Web Portal", null, (_, _) => Process.Start(new ProcessStartInfo($"http://127.0.0.1:{WebHost.WebPort}/") { UseShellExecute = true }));
         tray.ContextMenuStrip.Items.Add("Check for update", null, (_, _) => Updater.Check(true));
-        tray.ContextMenuStrip.Items.Add("Quit", null, (_, _) => { tray.Visible = false; relay.Dispose(); Application.Current.Shutdown(); });
+        tray.ContextMenuStrip.Items.Add("Quit", null, (_, _) => { tray.Visible = false; web.Dispose(); relay.Dispose(); Application.Current.Shutdown(); });
         tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) ShowQr(); };
 
         Closing += (_, e) => { e.Cancel = true; Hide(); };
@@ -549,6 +598,16 @@ public class MainWindow : Window
         image.StreamSource = new MemoryStream(png);
         image.EndInit();
         qr.Source = image;
+        RefreshShortLinkAsync(data);
+    }
+
+    async void RefreshShortLinkAsync(string longUrl)
+    {
+        if (shortLinkText != null) shortLinkText.Text = "Shortening link…";
+        var s = await Core.ShortenUrlAsync(longUrl);
+        currentShortUrl = s;
+        if (shortLinkText != null)
+            shortLinkText.Text = s == longUrl ? longUrl : s;
     }
 
     void SaveQr()

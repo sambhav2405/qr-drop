@@ -37,10 +37,61 @@ public class TrustStore
 
     public TrustStore(string dataDir)
     {
+        this.dataDir = dataDir;
         path = Path.Combine(dataDir, "trusted.json");
         if (!File.Exists(path)) return;
         try { data = JsonSerializer.Deserialize<TrustedData>(File.ReadAllText(path)) ?? new(); }
         catch (JsonException) { File.Copy(path, path + ".bad", true); }
+    }
+
+    readonly string dataDir;
+
+    byte[] GetLocalWrapKey()
+    {
+        var keyFile = Path.Combine(dataDir, "trust.key");
+        if (File.Exists(keyFile))
+        {
+            var raw = File.ReadAllBytes(keyFile);
+            if (raw.Length == 32) return raw;
+        }
+        var made = RandomNumberGenerator.GetBytes(32);
+        File.WriteAllBytes(keyFile, made);
+        if (!OperatingSystem.IsWindows())
+            try { File.SetUnixFileMode(keyFile, UnixFileMode.UserRead | UnixFileMode.UserWrite); } catch { }
+        return made;
+    }
+
+    string ProtectKey(byte[] rawKey)
+    {
+#if WINDOWS
+        return Convert.ToBase64String(ProtectedData.Protect(rawKey, Entropy, DataProtectionScope.CurrentUser));
+#else
+        var iv = RandomNumberGenerator.GetBytes(12);
+        var cipher = new byte[rawKey.Length];
+        var tag = new byte[16];
+        using var gcm = new AesGcm(GetLocalWrapKey(), 16);
+        gcm.Encrypt(iv, rawKey, cipher, tag);
+        var buf = new byte[12 + cipher.Length + 16];
+        Buffer.BlockCopy(iv, 0, buf, 0, 12);
+        Buffer.BlockCopy(cipher, 0, buf, 12, cipher.Length);
+        Buffer.BlockCopy(tag, 0, buf, 12 + cipher.Length, 16);
+        return Convert.ToBase64String(buf);
+#endif
+    }
+
+    byte[] UnprotectKey(string encoded)
+    {
+        var raw = Convert.FromBase64String(encoded);
+#if WINDOWS
+        return ProtectedData.Unprotect(raw, Entropy, DataProtectionScope.CurrentUser);
+#else
+        if (raw.Length < 12 + 16 + 32) throw new CryptographicException("bad key");
+        int clen = raw.Length - 28;
+        var plain = new byte[clen];
+        using var gcm = new AesGcm(GetLocalWrapKey(), 16);
+        gcm.Decrypt(raw.AsSpan(0, 12), raw.AsSpan(12, clen), raw.AsSpan(12 + clen, 16), plain);
+        return plain;
+#endif
     }
 
     public bool Enabled { get { lock (gate) return data.Enabled; } }
@@ -75,7 +126,7 @@ public class TrustStore
             throw new ArgumentException("invalid pair credentials");
         var cleanName = string.IsNullOrWhiteSpace(name) ? "Phone" : name.Trim();
         if (cleanName.Length > 60) cleanName = cleanName[..60];
-        var protectedKey = Convert.ToBase64String(ProtectedData.Protect(rawKey, Entropy, DataProtectionScope.CurrentUser));
+        var protectedKey = ProtectKey(rawKey);
         var now = DateTime.UtcNow;
         lock (gate)
         {
@@ -137,8 +188,8 @@ public class TrustStore
             var device = data.Devices.FirstOrDefault(d => d.Id == id);
             if (device == null) return null;
             byte[] keyBytes;
-            try { keyBytes = ProtectedData.Unprotect(Convert.FromBase64String(device.KeyProtected), Entropy, DataProtectionScope.CurrentUser); }
-            catch (CryptographicException) { return null; }
+            try { keyBytes = UnprotectKey(device.KeyProtected); }
+            catch (Exception) when (device.KeyProtected != null) { return null; }
 
             byte[] given;
             try { given = Convert.FromHexString(sigHex.Trim()); }

@@ -15,12 +15,29 @@ public static class UsbBridge
     static string FindAdb()
     {
         if (adbPath != null) return adbPath;
-        var candidates = new[]
+        if (OperatingSystem.IsWindows())
         {
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Android\Sdk\platform-tools\adb.exe"),
-            Path.Combine(Environment.GetEnvironmentVariable("ANDROID_HOME") ?? "", @"platform-tools\adb.exe")
-        };
-        adbPath = candidates.FirstOrDefault(p => !string.IsNullOrEmpty(p) && File.Exists(p)) ?? "adb.exe";
+            var candidates = new[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Android\Sdk\platform-tools\adb.exe"),
+                Path.Combine(Environment.GetEnvironmentVariable("ANDROID_HOME") ?? "", @"platform-tools\adb.exe")
+            };
+            adbPath = candidates.FirstOrDefault(p => !string.IsNullOrEmpty(p) && File.Exists(p)) ?? "adb.exe";
+        }
+        else
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var candidates = new[]
+            {
+                "/opt/homebrew/bin/adb",
+                "/usr/local/bin/adb",
+                "/usr/bin/adb",
+                Path.Combine(home, "Library/Android/sdk/platform-tools/adb"),
+                Path.Combine(home, "Android/Sdk/platform-tools/adb"),
+                Path.Combine(Environment.GetEnvironmentVariable("ANDROID_HOME") ?? "", "platform-tools/adb")
+            };
+            adbPath = candidates.FirstOrDefault(p => !string.IsNullOrEmpty(p) && File.Exists(p)) ?? "adb";
+        }
         return adbPath;
     }
 
