@@ -287,6 +287,12 @@ public sealed class PeerClient : IDisposable
             }
         }
         if (items.Count == 0) return;
+        await SendItemsAsync(items);
+    }
+
+    public async Task SendItemsAsync(List<(string FullPath, string Name, string Rel)> items)
+    {
+        if (host == null || items == null || items.Count == 0) return;
 
         var batch = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString();
         int sent = 0;

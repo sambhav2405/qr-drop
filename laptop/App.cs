@@ -346,18 +346,9 @@ public class MainWindow : Window
 
         var sendRow = new WrapPanel();
         sendRow.Children.Add(Pill("📋 Send copied", Teal, Brushes.White, SendCopied));
-        sendRow.Children.Add(Pill("📄 Files", Peach, Ink, () =>
-        {
-            var dialog = new OpenFileDialog { Multiselect = true };
-            if (dialog.ShowDialog(this) != true) return;
-            if (peer != null && sendToPeer) _ = SendToPeerPaths(dialog.FileNames);
-            else
-            {
-                foreach (var f in dialog.FileNames) core.Outbox.AddFile(f);
-                RelayOutIfOffline(dialog.FileNames);
-            }
-        }));
+        sendRow.Children.Add(Pill("📄 Files", Peach, Ink, () => ChooseFiles(false)));
         sendRow.Children.Add(Pill("📁 Folder", Sun, Ink, ChooseFolder));
+        sendRow.Children.Add(Pill("🤖 Agent (<20 MB)", Coral, Brushes.White, () => ChooseFiles(true)));
         send.Children.Add(sendRow);
 
         var peerPanel = new DockPanel();
@@ -445,6 +436,9 @@ public class MainWindow : Window
                 $"Allow “{name}” to quickly reconnect on this Wi-Fi without scanning QR again?\n\nPress Yes only if this is your own device.",
                 "QR Drop — Trust device", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
         });
+        Updater.OnUpdateFound = v => Dispatcher.BeginInvoke(() =>
+            tray.ShowBalloonTip(4000, "QR Drop update available", $"Version {v.Major}.{v.Minor} is ready — open QR Drop to update", Forms.ToolTipIcon.Info));
+
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         timer.Tick += (_, _) => Tick();
         timer.Start();
@@ -483,36 +477,171 @@ public class MainWindow : Window
         catch (COMException) { }
     }
 
-    public void EnqueuePaths(string[] paths, bool showWindowIfOffline = true)
+    void ChooseFiles(bool agentMode)
     {
-        if (peer != null && sendToPeer)
-        {
-            _ = SendToPeerPaths(paths);
-            return;
-        }
-        int files = 0, folders = 0;
-        foreach (var p in paths)
+        var dialog = new OpenFileDialog { Multiselect = true, Title = agentMode ? "Choose photos, videos or files (< 20 MB for Agent)" : "Choose files to send" };
+        if (dialog.ShowDialog(this) != true) return;
+        EnqueuePaths(dialog.FileNames, showWindowIfOffline: false, forceAgent: agentMode);
+    }
+
+    public void EnqueuePaths(string[] paths, bool showWindowIfOffline = true, bool forceAgent = false)
+    {
+        var valid = new List<string>();
+        bool hasDir = false;
+        int looseFiles = 0;
+        var receivedDir = Path.GetFullPath(core.Received).TrimEnd('\\');
+        foreach (var p in paths ?? Array.Empty<string>())
         {
             if (Directory.Exists(p))
             {
-                if (Path.GetFullPath(p).TrimEnd('\\').Equals(Path.GetFullPath(core.Received).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) continue;
-                int added = core.Outbox.AddFolder(p);
-                files += added;
-                if (added > 0) folders++;
+                if (Path.GetFullPath(p).TrimEnd('\\').Equals(receivedDir, StringComparison.OrdinalIgnoreCase)) continue;
+                valid.Add(p);
+                hasDir = true;
             }
             else if (File.Exists(p))
             {
                 if (Path.GetDirectoryName(p)?.Equals(core.Received, StringComparison.OrdinalIgnoreCase) == true) continue;
-                core.Outbox.AddFile(p);
-                files++;
+                valid.Add(p);
+                looseFiles++;
             }
         }
-        if (files == 0) return;
+        if (valid.Count == 0) return;
+
+        string folderName = null;
+        bool forAgent = forceAgent;
+        if (!hasDir && looseFiles >= 2)
+        {
+            var choice = AskBatchOptions(looseFiles, forceAgent);
+            if (choice.Cancelled) return;
+            folderName = choice.AsFolder ? choice.FolderName : null;
+            forAgent = choice.ForAgent;
+        }
+
+        if (forAgent)
+        {
+            _ = PrepareAndEnqueueAgentAsync(valid.ToArray(), folderName, showWindowIfOffline);
+            return;
+        }
+
+        var items = ExpandItems(valid, folderName);
+        if (items.Count == 0)
+        {
+            if (hasDir) status.Text = "That folder is empty";
+            return;
+        }
+        DeliverItems(items, hasDir ? 1 : 0, showWindowIfOffline);
+    }
+
+    (bool Cancelled, bool AsFolder, string FolderName, bool ForAgent) AskBatchOptions(int count, bool defaultAgent)
+    {
+        bool asFolder = false;
+        bool cancelled = true;
+        var win = new Window
+        {
+            Title = "Send multiple items", Width = 430, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize,
+            Owner = IsVisible ? this : null, WindowStartupLocation = IsVisible ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
+            Background = Back, Foreground = Ink, FontFamily = FontFamily
+        };
+        var root = new StackPanel { Margin = new Thickness(18) };
+        root.Children.Add(Text($"Send {count} items", 19, Coral, FontWeights.Black));
+        root.Children.Add(Text("Save them together inside one folder, or send normally.", 12, Mute));
+        root.Children.Add(Text("Folder name (when saved as folder)", 12, Ink, FontWeights.Bold));
+        var box = new TextBox
+        {
+            Text = $"Photos {DateTime.Now:dd-MMM}", FontSize = 14, Padding = new Thickness(10, 7, 10, 7),
+            Background = Card, Foreground = Ink, BorderBrush = Peach, BorderThickness = new Thickness(1.5),
+            Margin = new Thickness(0, 4, 0, 10)
+        };
+        root.Children.Add(box);
+        var agentCheck = new CheckBox
+        {
+            Content = "🤖 Share for Agent (auto-compress under 20 MB)", IsChecked = defaultAgent,
+            Foreground = Ink, FontWeight = FontWeights.SemiBold, FontSize = 12, Margin = new Thickness(0, 2, 0, 14)
+        };
+        root.Children.Add(agentCheck);
+        var btns = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
+        btns.Children.Add(Pill("Cancel", Peach, Ink, () => win.Close()));
+        btns.Children.Add(Pill("📄 Send Normally", Sun, Ink, () => { cancelled = false; asFolder = false; win.Close(); }));
+        btns.Children.Add(Pill("📁 Save as Folder", Teal, Brushes.White, () => { cancelled = false; asFolder = true; win.Close(); }));
+        root.Children.Add(btns);
+        win.Content = root;
+        win.ShowDialog();
+        return (cancelled, asFolder, MediaCompress.SanitizeFolderName(box.Text), agentCheck.IsChecked == true);
+    }
+
+    async System.Threading.Tasks.Task PrepareAndEnqueueAgentAsync(string[] paths, string folderName, bool showWindowIfOffline)
+    {
         bool online = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(15);
-        var msg = folders > 0 ? $"Queued {files} files from {folders} folder(s)" : $"Queued {files} file(s)";
+        bool toPeer = peer != null && sendToPeer;
+        long maxBytes = (toPeer || online || !cloudRelayEnabled) ? MediaCompress.AgentMaxBytes : 11_000_000L;
+        SetStatus("🤖 Compressing for Agent (< 20 MB)…");
+        try
+        {
+            var items = await MediaCompress.PrepareForAgentAsync(paths, core.Data, maxBytes, folderName,
+                msg => Dispatcher.BeginInvoke(() => SetStatus(msg)));
+            if (items.Count == 0) { SetStatus("Nothing compressible found"); return; }
+            DeliverItems(items, 0, showWindowIfOffline, agentPrepared: true);
+        }
+        catch (Exception e)
+        {
+            SetStatus("Agent compress failed: " + e.Message);
+        }
+    }
+
+    List<(string FullPath, string Name, string Rel)> ExpandItems(IEnumerable<string> paths, string folderName)
+    {
+        var items = new List<(string FullPath, string Name, string Rel)>();
+        var folderPrefix = string.IsNullOrWhiteSpace(folderName) ? null : MediaCompress.SanitizeFolderName(folderName);
+        foreach (var p in paths)
+        {
+            if (Directory.Exists(p))
+            {
+                var dir = new DirectoryInfo(p);
+                var stack = new Stack<DirectoryInfo>();
+                stack.Push(dir);
+                while (stack.Count > 0 && items.Count < 2000)
+                {
+                    var cur = stack.Pop();
+                    try
+                    {
+                        foreach (var sub in cur.EnumerateDirectories())
+                            if ((sub.Attributes & FileAttributes.ReparsePoint) == 0) stack.Push(sub);
+                        foreach (var file in cur.EnumerateFiles())
+                        {
+                            if ((file.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                            var rel = $"{dir.Name}/{Path.GetRelativePath(dir.FullName, file.FullName).Replace('\\', '/')}";
+                            items.Add((file.FullName, file.Name, rel));
+                            if (items.Count >= 2000) break;
+                        }
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+            else if (File.Exists(p))
+            {
+                var name = Path.GetFileName(p);
+                var rel = folderPrefix != null ? $"{folderPrefix}/{name}" : null;
+                items.Add((p, name, rel));
+            }
+        }
+        return items;
+    }
+
+    void DeliverItems(List<(string FullPath, string Name, string Rel)> items, int folders, bool showWindowIfOffline, bool agentPrepared = false)
+    {
+        if (peer != null && sendToPeer)
+        {
+            _ = SendToPeerItems(items);
+            return;
+        }
+        foreach (var it in items) core.Outbox.AddFile(it.FullPath, it.Rel ?? it.Name);
+        bool online = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(15);
+        var prefix = agentPrepared ? "🤖 Agent ready · " : "";
+        var msg = folders > 0 ? $"{prefix}Queued {items.Count} files from {folders} folder(s)" : $"{prefix}Queued {items.Count} file(s)";
         status.Text = online ? $"✔ {msg} → sending" : $"✔ {msg} — open QR Drop on phone";
         tray.ShowBalloonTip(2500, "QR Drop", status.Text, Forms.ToolTipIcon.None);
-        if (!online) RelayOutIfOffline(paths);
+        if (!online) RelayOutIfOffline(items);
         if (showWindowIfOffline && !online && !cloudRelayEnabled) ShowQr();
     }
 
@@ -531,14 +660,15 @@ public class MainWindow : Window
         if (was != now && IsVisible) { qrData = null; DrawQr(); }
     }
 
-    void RelayOutIfOffline(string[] paths)
+    void RelayOutIfOffline(List<(string FullPath, string Name, string Rel)> items)
     {
         if (!cloudRelayEnabled) return;
         bool online = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(15);
         if (online) return;
         _ = System.Threading.Tasks.Task.Run(async () =>
         {
-            foreach (var p in paths) if (File.Exists(p)) await relay.SendFileAsync(p);
+            foreach (var it in items)
+                if (File.Exists(it.FullPath)) await relay.SendFileAsync(it.FullPath, it.Rel ?? it.Name);
         });
     }
 
@@ -546,9 +676,7 @@ public class MainWindow : Window
     {
         using var dialog = new Forms.FolderBrowserDialog { Description = "Choose a folder to send", UseDescriptionForTitle = true };
         if (dialog.ShowDialog() != Forms.DialogResult.OK) return;
-        if (peer != null && sendToPeer) { _ = SendToPeerPaths(new[] { dialog.SelectedPath }); return; }
-        int n = core.Outbox.AddFolder(dialog.SelectedPath);
-        status.Text = n > 0 ? $"✔ Added {n} files from {Path.GetFileName(dialog.SelectedPath)}" : "That folder is empty";
+        EnqueuePaths(new[] { dialog.SelectedPath }, showWindowIfOffline: false);
     }
 
     static void SetAutoStart(bool on)
@@ -714,6 +842,14 @@ public class MainWindow : Window
         var p = peer;
         if (p == null) return;
         try { await p.SendPathsAsync(paths); }
+        catch (Exception e) { status.Text = "Send failed: " + e.Message; }
+    }
+
+    async System.Threading.Tasks.Task SendToPeerItems(List<(string FullPath, string Name, string Rel)> items)
+    {
+        var p = peer;
+        if (p == null) return;
+        try { await p.SendItemsAsync(items); }
         catch (Exception e) { status.Text = "Send failed: " + e.Message; }
     }
 

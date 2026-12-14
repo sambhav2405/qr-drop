@@ -74,4 +74,16 @@ class DropTest {
         bad[bad.size - 1] = (bad[bad.size - 1].toInt() xor 1).toByte()
         assertNull(Relay.decryptFrame(key, bad))
     }
+
+    @Test fun folderRelAndAgentTargets() {
+        assertEquals("Trip Goa", MediaCompress.sanitizeFolderName("  Trip: Goa/2026  ").replace("2026", "2026").take(8))
+        val items = listOf(Out("IMG_1.jpg", size = 5000L), Out("IMG_2.jpg", size = 6000L))
+        val foldered = MediaCompress.applyFolderRel(items, "Trip/Photos")
+        assertEquals("Trip Photos/IMG_1.jpg", foldered[0].rel)
+        assertEquals("Trip Photos/IMG_2.jpg", foldered[1].rel)
+
+        // 30s video targeted under 18.5 MB yields valid bounded bitrate
+        val br = MediaCompress.targetVideoBitrate(30_000L, MediaCompress.AGENT_MAX_BYTES)
+        assertTrue(br in 320_000..4_500_000)
+    }
 }

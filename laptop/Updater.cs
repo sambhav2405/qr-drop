@@ -21,6 +21,8 @@ public static class Updater
     static Version snoozedVer;
     static DateTime snoozedAtUtc = DateTime.MinValue;
 
+    public static Action<Version> OnUpdateFound;
+
     public static void Watch()
     {
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(20) };
@@ -53,6 +55,7 @@ public static class Updater
                 return;
             }
             if (!byHand && snoozedVer == latest && DateTime.UtcNow - snoozedAtUtc < TimeSpan.FromHours(12)) return;
+            OnUpdateFound?.Invoke(latest);
             var notes = root.TryGetProperty("body", out var body) ? body.GetString() : "";
             var dlg = new UpdateWindow(http, url, latest, mine, notes);
             if (dlg.ShowDialog() != true) { snoozedVer = latest; snoozedAtUtc = DateTime.UtcNow; }

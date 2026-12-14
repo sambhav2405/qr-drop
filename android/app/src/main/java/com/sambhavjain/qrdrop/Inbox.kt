@@ -83,8 +83,9 @@ object Inbox {
         var key: Laptop? = null
         var misses = 0
         while (visible || bgActive) {
-            val l = Drop.laptop
             val inFg = visible
+            if (!inFg) Updater.notifyIfAvailable(context, "qr-drop", "QRDrop.apk")
+            val l = Drop.laptop
             val onLan = inFg || hasLocalNetwork(context)
             var relayUsed = false
             if (l != null && onLan) {

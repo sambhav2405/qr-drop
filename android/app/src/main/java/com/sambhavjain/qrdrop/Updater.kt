@@ -3,16 +3,23 @@ package com.sambhavjain.qrdrop
 import android.app.Activity
 import android.app.Dialog
 import android.app.DownloadManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -83,6 +90,49 @@ object Updater {
                 }
             } catch (_: Exception) {
                 if (byHand) Handler(Looper.getMainLooper()).post { Toast.makeText(app, "Could not check. Is internet on?", Toast.LENGTH_SHORT).show() }
+            } finally {
+                inFlight.set(false)
+            }
+        }
+    }
+
+    /** Background check: posts a system notification once per release when an update is ready. */
+    fun notifyIfAvailable(ctx: Context, repo: String, asset: String) {
+        val app = ctx.applicationContext
+        val prefs = app.getSharedPreferences("updater", Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        if (now - prefs.getLong("bgAsked", 0L) < 6 * 60 * 60 * 1000L) return
+        if (Build.VERSION.SDK_INT >= 33 && app.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        if (!inFlight.compareAndSet(false, true)) return
+        thread {
+            try {
+                val link = URL("https://api.github.com/repos/$OWNER/$repo/releases/latest").openConnection() as HttpURLConnection
+                link.connectTimeout = 8_000
+                link.readTimeout = 8_000
+                link.setRequestProperty("Accept", "application/vnd.github+json")
+                link.setRequestProperty("User-Agent", "app-updater")
+                if (link.responseCode != 200) return@thread
+                val release = JSONObject(link.inputStream.bufferedReader().use { it.readText() })
+                prefs.edit().putLong("bgAsked", System.currentTimeMillis()).apply()
+                val latest = release.getString("tag_name").removePrefix("v")
+                val mine = app.packageManager.getPackageInfo(app.packageName, 0).versionName ?: return@thread
+                if (!newer(latest, mine) || prefs.getString("notifiedVer", "") == latest) return@thread
+                val files = release.getJSONArray("assets")
+                val hasAsset = (0 until files.length()).any { files.getJSONObject(it).getString("name") == asset }
+                if (!hasAsset) return@thread
+                prefs.edit().putString("notifiedVer", latest).apply()
+                val nm = app.getSystemService(NotificationManager::class.java)
+                nm.createNotificationChannel(NotificationChannel("updates", "App updates", NotificationManager.IMPORTANCE_DEFAULT))
+                val open = PendingIntent.getActivity(app, 707, Intent(app, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                val note = Notification.Builder(app, "updates")
+                    .setSmallIcon(R.drawable.ic_note)
+                    .setContentTitle("QR Drop v$latest available")
+                    .setContentText("Tap to update in-app (currently v$mine)")
+                    .setContentIntent(open)
+                    .setAutoCancel(true)
+                    .build()
+                nm.notify(707, note)
+            } catch (_: Exception) {
             } finally {
                 inFlight.set(false)
             }
@@ -297,6 +347,13 @@ object Updater {
                         bar.progress = 100
                         status.text = "Download ready — opening installer…"
                         if (dlg.isShowing && !activity.isFinishing && !activity.isDestroyed) dlg.dismiss()
+                        if (Build.VERSION.SDK_INT >= 26 && !app.packageManager.canRequestPackageInstalls()) {
+                            Toast.makeText(app, "Allow 'Install unknown apps' for QR Drop, then tap Update Now again", Toast.LENGTH_LONG).show()
+                            try {
+                                activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${app.packageName}")))
+                            } catch (_: Exception) { }
+                            return
+                        }
                         try {
                             activity.startActivity(
                                 Intent(Intent.ACTION_VIEW)

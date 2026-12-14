@@ -582,7 +582,7 @@ object Drop {
         val batch = System.currentTimeMillis().toString()
         queue.addAll(items.map { it.copy(loc = if (copyPathState.value && it.uri != null) batch else null) })
         val intent = Intent(c, SendService::class.java)
-        val uris = items.mapNotNull { it.uri }
+        val uris = items.mapNotNull { it.uri }.filter { it.scheme == "content" }
         if (uris.isNotEmpty()) {
             val clip = ClipData.newRawUri("files", uris[0])
             uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }

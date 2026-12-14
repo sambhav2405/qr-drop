@@ -14,6 +14,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -62,6 +63,7 @@ private val TIMERS = listOf("Never" to 0L, "10 min" to 600L, "1 hour" to 3600L, 
 class MainActivity : ComponentActivity() {
     private var ttl by mutableLongStateOf(0L)
     private var confirm by mutableStateOf<Laptop?>(null)
+    private var batchPrompt by mutableStateOf<Pair<List<Out>, Boolean>?>(null)
     private var widgetAction by mutableStateOf<String?>(null)
     private var clipWanted = false
     @Volatile private var autoReconnecting = false
@@ -176,7 +178,8 @@ class MainActivity : ComponentActivity() {
                     listOfNotNull(intent.getParcelableExtra(Intent.EXTRA_STREAM))
                 else intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
                 val files = uris.mapNotNull { Drop.fileOut(this, it) }
-                Drop.pending.addAll(files)
+                if (files.size >= 2) batchPrompt = files to false
+                else Drop.pending.addAll(files)
                 if (files.isEmpty()) intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.let { addText(linkIn(it)) }
             }
             Intent.ACTION_PROCESS_TEXT -> intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.let { addText(it) }
@@ -358,12 +361,49 @@ class MainActivity : ComponentActivity() {
                 Drop.status = "Photos permission needed for auto-sync"
             }
         }
+        fun sendOrQueue(rawItems: List<Out>, asFolder: String?, forAgent: Boolean) {
+            val baseItems = (if (asFolder != null) MediaCompress.applyFolderRel(rawItems, asFolder) else rawItems)
+                .map { it.copy(ttl = ttl) }
+            if (!forAgent) {
+                if (Drop.laptop != null) Drop.send(context, baseItems)
+                else { Drop.pending.addAll(baseItems); Drop.status = "Ready to send ${baseItems.size} file(s) — connect to laptop" }
+                return
+            }
+            Drop.sending = "🤖 Compressing for Agent (<20 MB)…"
+            Drop.fraction = -1f
+            Thread {
+                val maxBytes = if (Drop.laptop != null && Drop.laptop!!.hosts.isEmpty() && Drop.cloudRelayState.value) {
+                    11_000_000L
+                } else MediaCompress.AGENT_MAX_BYTES
+                val compressed = MediaCompress.compressAllForAgent(context, baseItems, maxBytes) { msg ->
+                    runOnUiThread { Drop.sending = msg }
+                }
+                runOnUiThread {
+                    Drop.sending = ""
+                    val oversized = compressed.count { it.size > maxBytes }
+                    if (Drop.laptop != null) Drop.send(context, compressed)
+                    else {
+                        Drop.pending.addAll(compressed)
+                        Drop.status = if (oversized > 0) "Ready (some files still > ${maxBytes / 1_000_000} MB)"
+                        else "✔ Compressed < 20 MB & queued — connect to send"
+                    }
+                }
+            }.start()
+        }
+        val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
+            val added = uris.mapNotNull { Drop.fileOut(context, it, ttl) }
+            if (added.size >= 2) batchPrompt = added to false
+            else if (added.size == 1) sendOrQueue(added, null, forAgent = false)
+        }
         val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             val added = uris.mapNotNull { Drop.fileOut(context, it, ttl) }
-            if (added.isNotEmpty()) {
-                if (Drop.laptop != null) Drop.send(context, added)
-                else { Drop.pending.addAll(added); Drop.status = "Ready to send ${added.size} file(s) — connect to laptop" }
-            }
+            if (added.size >= 2) batchPrompt = added to false
+            else if (added.size == 1) sendOrQueue(added, null, forAgent = false)
+        }
+        val pickAgent = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            val added = uris.mapNotNull { Drop.fileOut(context, it, ttl) }
+            if (added.size >= 2) batchPrompt = added to true
+            else if (added.size == 1) sendOrQueue(added, null, forAgent = true)
         }
         LaunchedEffect(widgetAction) {
             if (widgetAction == "files") {
@@ -527,8 +567,16 @@ class MainActivity : ComponentActivity() {
                         item {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    ActionTile("📄", "Send Files", "Pick & send fast", Teal, Color.White, Modifier.weight(1f)) { pick.launch(arrayOf("*/*")) }
-                                    ActionTile("📁", "Send Folder", "Keep structure", Peach, Ink, Modifier.weight(1f)) { pickFolder.launch(null) }
+                                    ActionTile("📷", "Photos / Video", "Save folder or normal", Coral, Color.White, Modifier.weight(1f)) {
+                                        pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                                    }
+                                    ActionTile("🤖", "For Agent", "Auto shrink < 20 MB", Teal, Color.White, Modifier.weight(1f)) {
+                                        pickAgent.launch(arrayOf("*/*"))
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    ActionTile("📄", "Send Files", "Any document or file", Mint, Ink, Modifier.weight(1f)) { pick.launch(arrayOf("*/*")) }
+                                    ActionTile("📁", "Send Folder", "Keep folder structure", Peach, Ink, Modifier.weight(1f)) { pickFolder.launch(null) }
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     ActionTile("📋", "Clipboard", "Send copied text", Sun, Ink, Modifier.weight(1f)) {
@@ -540,7 +588,7 @@ class MainActivity : ComponentActivity() {
                                             else -> Drop.send(context, listOf(out))
                                         }
                                     }
-                                    ActionTile("✏️", "Type / Note", if (showComposer) "Hide box" else "Write or paste", Mint, Ink, Modifier.weight(1f)) {
+                                    ActionTile("✏️", "Type / Note", if (showComposer) "Hide box" else "Write or paste", Card, Ink, Modifier.weight(1f)) {
                                         showComposer = !showComposer
                                     }
                                 }
@@ -605,6 +653,14 @@ class MainActivity : ComponentActivity() {
                                             val items = Drop.pending.map { it.copy(ttl = ttl) }
                                             Drop.pending.clear()
                                             Drop.send(context, items)
+                                        }
+                                    }
+                                    if (Drop.pending.any { it.uri != null }) {
+                                        Spacer(Modifier.height(6.dp))
+                                        Pill("🤖 Shrink < 20 MB & Send for Agent", Teal, Color.White, Modifier.fillMaxWidth()) {
+                                            val items = Drop.pending.toList()
+                                            Drop.pending.clear()
+                                            sendOrQueue(items, asFolder = null, forAgent = true)
                                         }
                                     }
                                 }
@@ -792,9 +848,10 @@ class MainActivity : ComponentActivity() {
 
                         item {
                             Clay(Card) {
+                                val verName = remember { runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "2.5" }.getOrDefault("2.5") }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
-                                        Text("QR Drop v2.4", fontWeight = FontWeight.Bold)
+                                        Text("QR Drop v$verName", fontWeight = FontWeight.Bold)
                                         Text("Check GitHub releases for app updates", fontSize = 12.sp, color = Mute)
                                     }
                                     Pill("Check update", Peach, Ink) { Updater.check(this@MainActivity, "qr-drop", "QRDrop.apk", byHand = true) }
@@ -881,6 +938,54 @@ class MainActivity : ComponentActivity() {
                 text = { Text("${l.name}\n${l.hosts.joinToString()}\n\nSay yes only if you scanned this QR yourself.") },
                 confirmButton = { TextButton({ confirm = null; connected(l) }) { Text("Connect") } },
                 dismissButton = { TextButton({ confirm = null }) { Text("Cancel") } },
+            )
+        }
+
+        batchPrompt?.let { (items, agentDefault) ->
+            val defaultName = remember(items) {
+                "Photos " + java.text.SimpleDateFormat("dd-MMM", java.util.Locale.ENGLISH).format(java.util.Date())
+            }
+            var folderName by remember(items) { mutableStateOf(defaultName) }
+            var shrinkAgent by remember(items) { mutableStateOf(agentDefault) }
+            val totalSize = remember(items) { items.filter { it.size > 0 }.sumOf { it.size } }
+            AlertDialog(
+                onDismissRequest = { batchPrompt = null },
+                title = { Text("Send ${items.size} items", fontWeight = FontWeight.Black) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "How should the receiver save them?" +
+                                if (totalSize > 0) " (${Formatter.formatShortFileSize(context, totalSize)})" else "",
+                            fontSize = 13.sp, color = Mute
+                        )
+                        OutlinedTextField(
+                            folderName, { folderName = it },
+                            label = { Text("Folder name (when saving as folder)") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                        )
+                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(if (shrinkAgent) Mint else Peach).padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("🤖 Share for Agent (< 20 MB)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                Text("Auto-compress photos/videos under 20 MB", fontSize = 11.sp, color = Mute)
+                            }
+                            Switch(shrinkAgent, { shrinkAgent = it })
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Pill("📁 Save as Folder", Coral, Color.White, Modifier.fillMaxWidth()) {
+                                batchPrompt = null
+                                sendOrQueue(items, asFolder = folderName, forAgent = shrinkAgent)
+                            }
+                            Pill("📄 Send Normally (loose files)", Teal, Color.White, Modifier.fillMaxWidth()) {
+                                batchPrompt = null
+                                sendOrQueue(items, asFolder = null, forAgent = shrinkAgent)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = { TextButton({ batchPrompt = null }) { Text("Cancel") } },
             )
         }
     }
