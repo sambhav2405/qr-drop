@@ -2,11 +2,18 @@
 
 Send files and copied text between an Android phone and a Windows laptop by scanning a QR code. It works over your own Wi-Fi or hotspot.
 
+**[Download for Windows and Android](https://github.com/sambhav2405/qr-drop/releases/latest)**
+
 ## Features
 - Scan the laptop's QR once, then send files or text
 - Ctrl+Alt+Q shows the QR from anywhere
 - Encrypted transfer; only a phone that scanned the QR can send
 - One setup file for the laptop, with the phone app inside
+
+## Under the hood
+- Transfers across different networks go through an AES-256-GCM encrypted relay
+- Quick reconnect on the same Wi-Fi uses an HMAC challenge
+- Unit tests check that tampered data is rejected
 
 ## Built with
 Windows app: C#, WPF, .NET 8. Phone app: Kotlin.
