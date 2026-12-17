@@ -340,13 +340,16 @@ public class MainWindow : Window
         if (mayAutoStart && !File.Exists(firstRun)) { SetAutoStart(true); auto.IsChecked = true; File.WriteAllText(firstRun, ""); }
         prefSec.Children.Add(auto);
         settingsTab.Children.Add(SoftSection(prefSec, Back, 16, 12));
+        hk = HotkeyModel.Load(core.Data);
+        settingsTab.Children.Add(SoftSection(BuildShortcutSection(), Back, 16, 12));
 
         var footSec = new DockPanel { Margin = new Thickness(0, 4, 0, 0) };
         var version = typeof(MainWindow).Assembly.GetName().Version;
         var check = Pill($"Update (v{version.Major}.{version.Minor})", Sun, Ink, () => Updater.Check(true));
         DockPanel.SetDock(check, Dock.Right);
         footSec.Children.Add(check);
-        footSec.Children.Add(Text("Shortcut: Ctrl + Alt + Q", 11, Mute, FontWeights.SemiBold));
+        shortcutLabel = Text("Shortcut", 11, Mute, FontWeights.SemiBold);
+        footSec.Children.Add(shortcutLabel);
         settingsTab.Children.Add(footSec);
 
         var leftBody = new StackPanel();
@@ -459,7 +462,10 @@ public class MainWindow : Window
         HwndSource.FromHwnd(handle).AddHook(Hook);
         AddClipboardFormatListener(handle);
         Closed += (_, _) => RemoveClipboardFormatListener(handle);
-        if (!RegisterHotKey(handle, 1, 0x0001 | 0x0002 | 0x4000, 'Q')) status.Text = "Ctrl+Alt+Q is used by another app";
+        hwnd = handle;
+        hk = HotkeyModel.Load(core.Data);
+        ApplyHotkeys();   // registers nothing until the person has seen the first-run window and chosen
+        if (HotkeyModel.NeedsAsking(hk)) Dispatcher.BeginInvoke(new Action(() => { var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) }; t.Tick += (_, _) => { t.Stop(); ShortcutWelcome(); }; t.Start(); }));
 
         core.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
         core.Connected += () => Dispatcher.BeginInvoke(() => status.Text = "✔ Phone connected " + DateTime.Now.ToString("HH:mm"));
@@ -482,14 +488,151 @@ public class MainWindow : Window
         CheckUsbQuiet();
     }
 
-    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
+    IntPtr hwnd;
+    HotkeyFile hk;
+    TextBlock shortcutLabel;
+    readonly Dictionary<string, string> hotkeyProblem = new();
+
+    // (Re)registers every shortcut the person switched on. Called at start and right after any change.
+    void ApplyHotkeys()
+    {
+        hotkeyProblem.Clear();
+        foreach (var d in HotkeyModel.All)
+        {
+            HotkeyWin.Unregister(hwnd, d);
+            var st = hk.List[d.Id];
+            if (hk.Decided && st.On && !HotkeyWin.Register(hwnd, d, st))
+                hotkeyProblem[d.Id] = $"{HotkeyModel.Format(st.Mods, st.Vk)} is used by another app.";
+        }
+        var main = hk.List["show"];
+        var label = hk.Decided && main.On ? HotkeyModel.Format(main.Mods, main.Vk) : null;
+        if (shortcutLabel != null) shortcutLabel.Text = label != null ? "Shortcut: " + label.Replace("+", " + ") : "Shortcut: off";
+        if (tray != null) tray.Text = label != null ? $"QR Drop ({label})" : "QR Drop";
+        if (hotkeyProblem.Count > 0 && status != null) status.Text = string.Join(" ", hotkeyProblem.Values);
+    }
+
+    void SaveHotkeys() { HotkeyModel.Save(core.Data, hk); ApplyHotkeys(); }
+
+    void ShortcutWelcome()
+    {
+        var w = new Window
+        {
+            Title = "QR Drop shortcuts", Width = 400, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize,
+            WindowStartupLocation = WindowStartupLocation.CenterScreen, Background = Back, Topmost = true
+        };
+        var p = new StackPanel { Margin = new Thickness(22) };
+        p.Children.Add(Text("Keyboard shortcuts", 20, Ink, FontWeights.Black));
+        p.Children.Add(Text("QR Drop can listen for these keys anywhere in Windows:", 12, Mute, FontWeights.SemiBold));
+        foreach (var d in HotkeyModel.All)
+        {
+            var l = Text($"Press {HotkeyModel.Format(d.Mods, d.Vk)}: {d.Help}", 13, Ink, FontWeights.SemiBold);
+            l.TextWrapping = TextWrapping.Wrap; l.Margin = new Thickness(0, 10, 0, 0);
+            p.Children.Add(l);
+        }
+        var row = new WrapPanel { Margin = new Thickness(0, 16, 0, 0) };
+        void Decide(bool on)
+        {
+            foreach (var d in HotkeyModel.All) hk.List[d.Id].On = on;
+            hk.Decided = true; hk.Seen = HotkeyModel.All.Count;
+            SaveHotkeys(); w.Close();
+            if (!on) { Show(); Activate(); SelectLeftTab(1); }
+        }
+        row.Children.Add(Pill("Keep", Teal, Brushes.White, () => Decide(true)));
+        row.Children.Add(Pill("Customize", Sun, Ink, () => Decide(false)));
+        p.Children.Add(row);
+        p.Children.Add(Text("You can change this any time in Settings.", 11, Mute, FontWeights.Normal));
+        w.Content = p;
+        w.Closing += (_, _) => { if (!hk.Decided) { hk.Decided = true; hk.Seen = HotkeyModel.All.Count; foreach (var d in HotkeyModel.All) hk.List[d.Id].On = false; SaveHotkeys(); } };
+        w.Show();
+    }
+
+    // Settings: one row per shortcut: switch, current keys, Change, Reset
+    StackPanel BuildShortcutSection()
+    {
+        var sec = new StackPanel();
+        sec.Children.Add(Text("Shortcuts", 14, Ink, FontWeights.Black));
+        foreach (var d in HotkeyModel.All)
+        {
+            var row = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+            var keys = Text("", 12, Mute, FontWeights.SemiBold);
+            var on = new CheckBox { Content = d.Name, Foreground = Ink, VerticalAlignment = VerticalAlignment.Center, MinWidth = 120 };
+            void Show_() { var st = hk.List[d.Id]; on.IsChecked = st.On && hk.Decided; keys.Text = HotkeyModel.Format(st.Mods, st.Vk); }
+            Show_();
+            on.Click += (_, _) =>
+            {
+                var st = hk.List[d.Id];
+                if (on.IsChecked == true)
+                {
+                    var why = HotkeyModel.Check(d.Id, st.Mods, st.Vk, hk);
+                    if (why != null) { on.IsChecked = false; status.Text = why; return; }
+                }
+                st.On = on.IsChecked == true; hk.Decided = true; hk.Seen = HotkeyModel.All.Count; SaveHotkeys();
+                if (st.On && hotkeyProblem.ContainsKey(d.Id)) { st.On = false; on.IsChecked = false; SaveHotkeys(); }
+            };
+            var change = Pill("Change", Peach, Ink, () =>
+            {
+                var picked = AskKeys(d.Name);
+                if (picked == null) return;
+                var (m, v) = picked.Value;
+                var why = HotkeyModel.Check(d.Id, m, v, hk);
+                if (why != null) { status.Text = why; return; }
+                var st = hk.List[d.Id]; var (om, ov, oon) = (st.Mods, st.Vk, st.On);
+                st.Mods = m; st.Vk = v; st.On = true; hk.Decided = true; hk.Seen = HotkeyModel.All.Count;
+                SaveHotkeys();
+                if (hotkeyProblem.ContainsKey(d.Id)) { st.Mods = om; st.Vk = ov; st.On = oon; SaveHotkeys(); status.Text = $"{HotkeyModel.Format(m, v)} is used by another app. Try another."; }
+                Show_();
+            });
+            var reset = Pill("Reset", Sun, Ink, () =>
+            {
+                var st = hk.List[d.Id]; st.Mods = d.Mods; st.Vk = d.Vk; st.On = true; hk.Decided = true; hk.Seen = HotkeyModel.All.Count;
+                SaveHotkeys(); Show_();
+            });
+            DockPanel.SetDock(reset, Dock.Right); DockPanel.SetDock(change, Dock.Right); DockPanel.SetDock(keys, Dock.Right);
+            keys.Margin = new Thickness(0, 0, 8, 0); keys.VerticalAlignment = VerticalAlignment.Center;
+            row.Children.Add(reset); row.Children.Add(change); row.Children.Add(keys); row.Children.Add(on);
+            sec.Children.Add(row);
+        }
+        return sec;
+    }
+
+    // small window: press the new keys
+    (uint, uint)? AskKeys(string what)
+    {
+        (uint, uint)? result = null;
+        var w = new Window
+        {
+            Title = "New shortcut", Width = 340, Height = 150, ResizeMode = ResizeMode.NoResize, Owner = IsVisible ? this : null,
+            WindowStartupLocation = WindowStartupLocation.CenterScreen, Background = Back, Topmost = true
+        };
+        var p = new StackPanel { Margin = new Thickness(18) };
+        p.Children.Add(Text($"Press the keys for “{what}”", 14, Ink, FontWeights.Bold));
+        var shown = Text("Waiting…  (Esc to cancel)", 13, Mute, FontWeights.SemiBold); shown.Margin = new Thickness(0, 10, 0, 0);
+        p.Children.Add(shown);
+        w.Content = p;
+        w.PreviewKeyDown += (_, e) =>
+        {
+            e.Handled = true;
+            var key = e.Key == Key.System ? e.SystemKey : e.Key;
+            if (key == Key.Escape) { w.Close(); return; }
+            if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt or Key.LeftShift or Key.RightShift or Key.LWin or Key.RWin) return;
+            uint m = 0;
+            if ((Keyboard.Modifiers & ModifierKeys.Control) != 0) m |= HotkeyModel.Ctrl;
+            if ((Keyboard.Modifiers & ModifierKeys.Alt) != 0) m |= HotkeyModel.Alt;
+            if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0) m |= HotkeyModel.Shift;
+            if ((Keyboard.Modifiers & ModifierKeys.Windows) != 0) m |= HotkeyModel.Win;
+            result = (m, (uint)KeyInterop.VirtualKeyFromKey(key));
+            w.Close();
+        };
+        w.ShowDialog();
+        return result;
+    }
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll", SetLastError = true)] static extern bool AddClipboardFormatListener(IntPtr hwnd);
     [DllImport("user32.dll", SetLastError = true)] static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
 
     IntPtr Hook(IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled)
     {
-        if (msg == 0x0312) { ShowQr(); handled = true; }
+        if (msg == 0x0312) { if (w.ToInt32() == 1) ShowQr(); handled = true; }
         else if (msg == 0x031D) OnClipboardChanged();
         else if (msg == 0x0219) CheckUsbQuiet();
         return IntPtr.Zero;
