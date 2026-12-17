@@ -450,7 +450,7 @@ public class MainWindow : Window
         tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) ShowQr(); };
 
         Closing += (_, e) => { e.Cancel = true; Hide(); };
-        KeyDown += (_, e) => { if (e.Key == Key.Escape) Hide(); };
+        KeyDown += (_, e) => { if (e.Key == Key.Escape) { if (settingsTab.Visibility == Visibility.Visible) SelectLeftTab(0); else Hide(); } };
         IsVisibleChanged += (_, _) =>
         {
             if (timer != null) timer.Interval = IsVisible ? TimeSpan.FromMilliseconds(400) : TimeSpan.FromSeconds(5);

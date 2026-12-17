@@ -918,7 +918,7 @@ class MainActivity : ComponentActivity() {
                                 fun open(u: String, action: String = Intent.ACTION_VIEW) =
                                     runCatching { context.startActivity(Intent(action, Uri.parse(u))) }
                                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    TextButton({ open("mailto:" + "jainsambhav877" + "@" + "gmail.com", Intent.ACTION_SENDTO) }) { Text("Email", fontSize = 12.sp) }
+                                    TextButton({ open("mailto:jainsambhav877@gmail.com", Intent.ACTION_SENDTO) }) { Text("Email", fontSize = 12.sp) }
                                     TextButton({ open("https://sambhav2405.github.io/apps/") }) { Text("All apps", fontSize = 12.sp) }
                                     TextButton({ open("https://github.com/sambhav2405/qr-drop") }) { Text("Source", fontSize = 12.sp) }
                                 }

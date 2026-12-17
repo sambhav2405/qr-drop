@@ -25,7 +25,7 @@ static class About
         p.Children.Add(new TextBlock { Text = "QR Drop", FontSize = 28, FontWeight = FontWeights.Black, Foreground = coral });
         p.Children.Add(new TextBlock { Text = "Version " + ver, Foreground = ink, Margin = new Thickness(0, 0, 0, 12) });
         p.Children.Add(new TextBlock { Text = "Made by Sambhav Jain", FontSize = 16, FontWeight = FontWeights.Bold, Foreground = ink });
-        var mail = "jainsambhav877" + "@" + "gmail.com";
+        var mail = "jainsambhav877@gmail.com";
         p.Children.Add(Link(mail, "mailto:" + mail));
         p.Children.Add(Link("Apps: sambhav2405.github.io/apps", "https://sambhav2405.github.io/apps/"));
         p.Children.Add(Link("Source code on GitHub", "https://github.com/sambhav2405/qr-drop"));
