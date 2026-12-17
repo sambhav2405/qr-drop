@@ -110,6 +110,16 @@ textarea:focus{border-color:var(--teal)}
       <p id="pairSub" class="sub">Scan QR from desktop, paste a link, or start a Web Room for browser-to-browser drop.</p>
 
       <div class="row" style="margin-bottom:8px">
+        <button class="btn teal" id="btnScan" style="flex:1;justify-content:center;padding:12px">📷 Scan QR from the computer</button>
+        <button class="btn soft sm" id="btnScanPhoto">🖼 From photo</button>
+        <input type="file" id="scanFile" accept="image/*" hidden>
+      </div>
+      <div id="scanBox" style="display:none;margin-bottom:8px">
+        <video id="scanVideo" playsinline muted style="width:100%;border-radius:16px;background:#000;max-height:300px;object-fit:cover"></video>
+        <div id="scanMsg" class="sub" style="margin-top:4px">Point the camera at the QR on the computer</div>
+        <button class="btn peach sm" id="btnScanStop">Cancel</button>
+      </div>
+      <div class="row" style="margin-bottom:8px">
         <button class="btn coral sm" id="btnNewRoom">✨ Create Web Room</button>
         <button class="btn soft sm" id="btnCopyRoomQr" style="display:none">📋 Copy Link</button>
       </div>
@@ -383,6 +393,48 @@ textarea:focus{border-color:var(--teal)}
     const fp = randHex(64);
     const relay = randSecret();
     applySession(fp, relay, "Web Room", "host");
+  };
+
+  // ---- scan a QR with the camera (needs https and a browser that has BarcodeDetector, e.g. Chrome/Edge on Android) ----
+  let scanStream = null, scanTimer = null;
+  const hasDetector = "BarcodeDetector" in window;
+  function stopScan() {
+    clearInterval(scanTimer); scanTimer = null;
+    if (scanStream) scanStream.getTracks().forEach(t => t.stop());
+    scanStream = null; $("scanBox").style.display = "none";
+  }
+  function gotText(txt) {
+    const parsed = parseParams(txt);
+    if (!parsed) { toast("That QR is not a QR Drop code", true); return false; }
+    $("linkInput").value = txt; applySession(parsed.fp, parsed.relay, parsed.name, "client"); return true;
+  }
+  $("btnScan").onclick = async () => {
+    if (!hasDetector || !navigator.mediaDevices) {
+      toast("This browser cannot scan here. Open your phone Camera app and scan the QR, or paste the link below.", true); return;
+    }
+    try {
+      const det = new BarcodeDetector({ formats: ["qr_code"] });
+      scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+      const v = $("scanVideo"); v.srcObject = scanStream; await v.play();
+      $("scanBox").style.display = "block"; $("scanMsg").textContent = "Point the camera at the QR on the computer";
+      scanTimer = setInterval(async () => {
+        try { const r = await det.detect(v); if (r.length && gotText(r[0].rawValue)) stopScan(); } catch {}
+      }, 400);
+    } catch (e) {
+      stopScan();
+      toast(e && e.name === "NotAllowedError" ? "Camera is blocked. Allow it in the browser, or paste the link." : "Could not open the camera. Paste the link instead.", true);
+    }
+  };
+  $("btnScanStop").onclick = stopScan;
+  $("btnScanPhoto").onclick = () => $("scanFile").click();
+  $("scanFile").onchange = async e => {
+    const file = e.target.files[0]; e.target.value = ""; if (!file) return;
+    if (!hasDetector) { toast("This browser cannot read QR pictures. Paste the link instead.", true); return; }
+    try {
+      const bmp = await createImageBitmap(file);
+      const r = await new BarcodeDetector({ formats: ["qr_code"] }).detect(bmp);
+      if (!r.length) toast("No QR found in that picture", true); else gotText(r[0].rawValue);
+    } catch { toast("Could not read that picture", true); }
   };
 
   $("btnJoinLink").onclick = () => {

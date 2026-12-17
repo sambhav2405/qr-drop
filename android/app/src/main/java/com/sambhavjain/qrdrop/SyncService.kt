@@ -62,8 +62,8 @@ class SyncService : Service() {
                 override fun onLost(network: Network) = Inbox.wake()
             }
             netCallback = cb
-            val req = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
-            runCatching { cm.registerNetworkCallback(req, cb) }
+            // any network change (Wi-Fi, hotspot, mobile data) can change how the laptop is reached, not only Wi-Fi
+            runCatching { cm.registerDefaultNetworkCallback(cb) }
         }
     }
 

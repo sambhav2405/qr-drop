@@ -91,9 +91,12 @@ object Inbox {
             if (l != null && onLan) {
                 try {
                     if (l != key) { host = null; key = l; misses = 0 }
+                    if (host == null && Drop.link != Link.LIVE) main.post { if (Drop.laptop == l) Drop.setLink(Link.CHECKING) }
                     val h = host ?: Net.reach(l, context).also { host = it }
                     collect(context, l, h)
                     misses = 0
+                    val ms = Net.lastRttMs
+                    main.post { if (Drop.laptop == l) Drop.setLink(Link.LIVE, h, ms) }
                 } catch (e: SessionOver) {
                     val trusted = if (Drop.autoReconnectState.value) Drop.isTrusted(l.fingerprint) else null
                     var reconnected = false
@@ -114,14 +117,15 @@ object Inbox {
                         host = null
                         misses++
                         main.post { if (Drop.laptop == l) Drop.connect(context, null) }
-                    }
+                    } else main.post { Drop.setLink(Link.LIVE, host.orEmpty(), Net.lastRttMs) }
                 } catch (e: Exception) {
                     host = null // laptop asleep or out of range
                     misses++
                     if (Drop.cloudRelayState.value && l.relay.isNotEmpty()) {
                         relayUsed = true
                         pollRelay(context, l)
-                    }
+                        main.post { if (Drop.laptop == l) Drop.setLink(Link.RELAY, note = "via internet") }
+                    } else main.post { if (Drop.laptop == l) Drop.setLink(Link.OFFLINE, note = "laptop not reachable") }
                 }
             } else {
                 host = null
@@ -129,7 +133,8 @@ object Inbox {
                 if (l != null && Drop.cloudRelayState.value && l.relay.isNotEmpty()) {
                     relayUsed = true
                     pollRelay(context, l)
-                }
+                    main.post { if (Drop.laptop == l) Drop.setLink(Link.RELAY, note = "via internet") }
+                } else if (l != null) main.post { if (Drop.laptop == l) Drop.setLink(Link.OFFLINE, note = "not on the same network") }
             }
 
             val delayMs = when {

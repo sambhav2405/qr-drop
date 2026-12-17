@@ -427,7 +427,7 @@ public class Core
 
                 if (request[0] == "GET" && parts[0] == "/inbox") Inbox(tls, query.GetValueOrDefault("after"));
                 else if (request[0] == "GET" && parts[0] == "/file") SendFile(tls, query.GetValueOrDefault("id"));
-                else if (request[0] == "GET" && parts[0] == "/hello") { Connected?.Invoke(); Reply(tls, 200, "{\"ok\":true}"); }
+                else if (request[0] == "GET" && parts[0] == "/hello") { PhoneSeen = DateTime.UtcNow; Connected?.Invoke(); Reply(tls, 200, "{\"ok\":true}"); }
                 else if (request[0] == "POST" && parts[0] == "/pair") Pair(input, tls, head);
                 else if (request[0] == "POST" && parts[0] == "/text") Text(input, tls, head, ttl);
                 else if (request[0] == "POST" && parts[0] == "/upload") Upload(input, tls, head, query.GetValueOrDefault("name"), query.GetValueOrDefault("rel"), ttl, query.GetValueOrDefault("loc"));

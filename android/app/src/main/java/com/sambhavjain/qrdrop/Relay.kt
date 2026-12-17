@@ -25,7 +25,8 @@ object Relay {
     const val MAX_BYTES = 12L * 1024 * 1024
     private const val BASE = "https://ntfy.sh"
     private val seenIds = ConcurrentHashMap.newKeySet<String>()
-    @Volatile private var lastMsgId = "all"
+    /** where polling stopped, kept across app restarts: without it every restart re-downloaded the last 12 hours of old files */
+    @Volatile private var lastMsgId: String? = null
 
     private fun sha256(s: String): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8))
@@ -128,10 +129,15 @@ object Relay {
         }
     }
 
+    private fun sincePref(context: Context) = context.getSharedPreferences("drop", Context.MODE_PRIVATE)
+
     fun poll(context: Context, l: Laptop, onText: (String) -> Unit, onFile: (String, Uri) -> Unit) {
         if (l.relay.isEmpty()) return
         val (_, down, key) = derive(l.fingerprint, l.relay)
-        val c = (URL("$BASE/$down/json?poll=1&since=$lastMsgId").openConnection() as HttpURLConnection).apply {
+        val topicKey = "relaySince_$down"
+        // first ever poll on this phone: only the last 10 minutes, never the whole server cache
+        val since = lastMsgId ?: sincePref(context).getString(topicKey, null) ?: ((System.currentTimeMillis() / 1000L) - 600L).toString()
+        val c = (URL("$BASE/$down/json?poll=1&since=$since").openConnection() as HttpURLConnection).apply {
             connectTimeout = 6000
             readTimeout = 15000
         }
@@ -144,7 +150,7 @@ object Relay {
         for (line in body.lineSequence()) {
             if (line.isBlank()) continue
             val root = runCatching { JSONObject(line) }.getOrNull() ?: continue
-            root.optString("id").takeIf { it.isNotEmpty() }?.let { lastMsgId = it }
+            root.optString("id").takeIf { it.isNotEmpty() }?.let { lastMsgId = it; sincePref(context).edit().putString(topicKey, it).apply() }
             if (root.optString("event") != "message") continue
             val attUrl = root.optJSONObject("attachment")?.optString("url") ?: continue
             if (!attUrl.startsWith("https://", ignoreCase = true)) continue

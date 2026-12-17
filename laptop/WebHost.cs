@@ -11,6 +11,8 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using QRCoder;
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
 
 namespace QRDrop;
 
@@ -26,6 +28,81 @@ public sealed class WebHost : IDisposable
     CancellationTokenSource cts;
 
     public event Action<Item> Arrived;
+    public event Action<string> BrowserPaired;
+
+    // ---- who may use this page --------------------------------------------------------------
+    // This computer itself (127.0.0.1) always may. Other devices on the network may only if the owner
+    // turned "Browser access" on AND the browser proved it knows the short code shown on this computer.
+    readonly string lanFlag;
+    public bool LanOpen { get; private set; }
+    readonly ConcurrentDictionary<string, DateTime> browserKeys = new();
+    string pairCode = ""; DateTime pairCodeUtc = DateTime.MinValue;
+    int pairFails; DateTime lockUntilUtc = DateTime.MinValue;
+    static readonly TimeSpan CodeLife = TimeSpan.FromMinutes(2), KeyLife = TimeSpan.FromHours(12);
+
+    public string PairCode()
+    {
+        if (DateTime.UtcNow - pairCodeUtc > CodeLife || pairCode == "")
+        {
+            pairCode = RandomNumberGenerator.GetInt32(0, 1000000).ToString("D6");
+            pairCodeUtc = DateTime.UtcNow;
+        }
+        return pairCode;
+    }
+    public int CodeSecondsLeft() => Math.Max(0, (int)(CodeLife - (DateTime.UtcNow - pairCodeUtc)).TotalSeconds);
+
+    public void SetLan(bool on)
+    {
+        if (on == LanOpen && listener != null) return;
+        LanOpen = on;
+        try { if (on) File.WriteAllText(lanFlag, "1"); else if (File.Exists(lanFlag)) File.Delete(lanFlag); } catch { }
+        if (!on) browserKeys.Clear();
+        Stop(); Start();
+    }
+
+    public void SignOutBrowsers() => browserKeys.Clear();
+    public int BrowserCount => browserKeys.Count(k => DateTime.UtcNow - k.Value < KeyLife);
+
+    static bool IsLoopback(TcpClient c) => c.Client.RemoteEndPoint is IPEndPoint ep && IPAddress.IsLoopback(ep.Address);
+
+    bool KeyOk(Dictionary<string, string> head)
+    {
+        var key = head.GetValueOrDefault("x-drop-key");
+        if (key == null && head.TryGetValue("cookie", out var ck))
+            foreach (var p in ck.Split(';')) { var kv = p.Trim().Split('=', 2); if (kv.Length == 2 && kv[0] == "qdk") key = kv[1]; }
+        return key != null && browserKeys.TryGetValue(key, out var t) && DateTime.UtcNow - t < KeyLife;
+    }
+
+    // blocks other web pages (and DNS-rebinding tricks) from talking to this server in the user's browser
+    static bool HostLooksRight(Dictionary<string, string> head)
+    {
+        var host = (head.GetValueOrDefault("host") ?? "").Split(':')[0].Trim('[', ']');
+        if (!(host == "localhost" || IPAddress.TryParse(host, out _))) return false;
+        var origin = head.GetValueOrDefault("origin");
+        return origin == null || origin.EndsWith("//" + head.GetValueOrDefault("host"), StringComparison.OrdinalIgnoreCase);
+    }
+
+    void HandlePair(Stream stream, Stream input, Dictionary<string, string> head)
+    {
+        if (DateTime.UtcNow < lockUntilUtc) { WriteJson(stream, 429, new { error = "wait", seconds = (int)(lockUntilUtc - DateTime.UtcNow).TotalSeconds + 1 }); return; }
+        var given = Encoding.UTF8.GetString(ReadBody(input, head, 64)).Trim();
+        var code = PairCode();
+        bool ok = given.Length == 6 && CodeSecondsLeft() > 0 &&
+                  CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(given), Encoding.ASCII.GetBytes(code));
+        if (!ok)
+        {
+            if (++pairFails >= 5) { pairFails = 0; lockUntilUtc = DateTime.UtcNow.AddSeconds(60); pairCode = ""; }
+            WriteJson(stream, 403, new { error = "wrong code" });
+            return;
+        }
+        pairFails = 0; pairCode = ""; // one use only
+        var key = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+        browserKeys[key] = DateTime.UtcNow;
+        foreach (var old in browserKeys.Where(k => DateTime.UtcNow - k.Value > KeyLife).Select(k => k.Key).ToList()) browserKeys.TryRemove(old, out _);
+        BrowserPaired?.Invoke(head.GetValueOrDefault("user-agent") ?? "a browser");
+        WriteReply(stream, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes("{\"ok\":true}"),
+            $"Set-Cookie: qdk={key}; Path=/; HttpOnly; SameSite=Strict; Max-Age={(int)KeyLife.TotalSeconds}\r\n");
+    }
 
     public WebHost(Core core, RelayBridge relay, Func<bool> getRelay, Action<bool> setRelay)
     {
@@ -33,6 +110,8 @@ public sealed class WebHost : IDisposable
         this.relay = relay;
         this.getRelay = getRelay;
         this.setRelay = setRelay;
+        lanFlag = Path.Combine(core.Data, "web-lan-on");
+        LanOpen = File.Exists(lanFlag);
         uploadStage = Path.Combine(core.Data, "web-out");
         Directory.CreateDirectory(uploadStage);
     }
@@ -47,7 +126,7 @@ public sealed class WebHost : IDisposable
     {
         if (listener != null) return;
         cts = new CancellationTokenSource();
-        listener = new TcpListener(IPAddress.Any, WebPort);
+        listener = new TcpListener(LanOpen ? IPAddress.Any : IPAddress.Loopback, WebPort);
         listener.Start();
         var token = cts.Token;
         new Thread(() =>
@@ -99,7 +178,7 @@ public sealed class WebHost : IDisposable
 
     static void WriteReply(Stream s, int code, string contentType, byte[] body, string extraHeaders = "")
     {
-        var hdr = $"HTTP/1.1 {code} OK\r\nContent-Type: {contentType}\r\nContent-Length: {body.Length}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\n{extraHeaders}Connection: close\r\n\r\n";
+        var hdr = $"HTTP/1.1 {code} OK\r\nContent-Type: {contentType}\r\nContent-Length: {body.Length}\r\nCache-Control: no-store\r\n{extraHeaders}Connection: close\r\n\r\n";
         var hBytes = Encoding.ASCII.GetBytes(hdr);
         s.Write(hBytes);
         s.Write(body);
@@ -136,6 +215,15 @@ public sealed class WebHost : IDisposable
                     .GroupBy(p => p[0]).ToDictionary(g => g.Key, g => Uri.UnescapeDataString(g.First()[1].Replace('+', ' ')));
 
                 if (method == "OPTIONS") { WriteReply(stream, 204, "text/plain", Array.Empty<byte>()); return; }
+                bool local = IsLoopback(client);
+                if (!HostLooksRight(head)) { WriteJson(stream, 403, new { error = "bad host" }); return; }
+                if (method == "POST" && path == "/api/pair" && !local) { HandlePair(stream, input, head); return; }
+                if (method == "GET" && path == "/api/hello") { WriteJson(stream, 200, new { name = Environment.MachineName, local, paired = local || KeyOk(head) }); return; }
+                if (!local && !(method == "GET" && (path == "/" || path == "/web")) && !KeyOk(head))
+                { WriteJson(stream, 401, new { error = "pair first" }); return; }
+                if (local && method == "GET" && path == "/api/code") { WriteJson(stream, 200, new { code = PairCode(), seconds = CodeSecondsLeft(), lan = LanOpen, browsers = BrowserCount, url = LocalLanUrl() }); return; }
+                if (local && method == "POST" && path == "/api/lan") { SetLan(query.GetValueOrDefault("on") == "1"); WriteJson(stream, 200, new { lan = LanOpen }); return; }
+                if (local && method == "POST" && path == "/api/signout") { SignOutBrowsers(); WriteJson(stream, 200, new { ok = true }); return; }
                 if (method == "GET" && (path == "/" || path == "/web")) { WriteReply(stream, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(HtmlPage())); return; }
                 if (method == "GET" && path == "/api/info") { HandleInfo(stream); return; }
                 if (method == "GET" && path == "/api/update") { HandleUpdate(stream, query.GetValueOrDefault("force") == "1"); return; }
@@ -194,6 +282,8 @@ public sealed class WebHost : IDisposable
                     return;
                 }
 
+                if (!local && method == "POST" && (path == "/api/usb" || path == "/api/toggle-relay" || path == "/api/newqr" || path == "/api/forget"))
+                { WriteJson(stream, 403, new { error = "only on the laptop" }); return; }
                 if (method == "POST" && path == "/api/usb")
                 {
                     bool ok = UsbBridge.RefreshAsync().GetAwaiter().GetResult();
@@ -328,10 +418,16 @@ public sealed class WebHost : IDisposable
         core.Outbox.Delivered(item);
     }
 
-    public void Dispose()
+    void Stop()
     {
         cts?.Cancel();
         try { listener?.Stop(); } catch { }
+        listener = null;
+    }
+
+    public void Dispose()
+    {
+        Stop();
         cts?.Dispose();
     }
 
@@ -374,6 +470,16 @@ textarea{width:100%;min-height:80px;border:1.5px solid rgba(74,42,34,.12);border
 </style>
 </head>
 <body>
+<div id=""pairBg"" class=""upd-bg"">
+  <div class=""upd-card"">
+    <div style=""font-size:34px"">🔐</div>
+    <h2 style=""color:var(--coral);font-size:21px;font-weight:900"" id=""pairH"">Connect to this computer</h2>
+    <p style=""font-size:13px;color:var(--mute)"" id=""pairP"">Type the 6-digit code shown on the computer (tray icon → Browser access).</p>
+    <input id=""pairIn"" inputmode=""numeric"" maxlength=""6"" autocomplete=""one-time-code"" placeholder=""000000"" style=""text-align:center;font:900 28px monospace;letter-spacing:6px;border:2px solid var(--peach);border-radius:14px;padding:8px;width:100%"">
+    <div id=""pairMsg"" class=""toast""></div>
+    <button class=""pill coral"" id=""pairGo"" style=""justify-content:center;padding:12px"">Connect</button>
+  </div>
+</div>
 <div class=""wrap"">
   <div class=""top"">
     <div class=""brand"">
@@ -404,6 +510,12 @@ textarea{width:100%;min-height:80px;border:1.5px solid rgba(74,42,34,.12);border
         <div class=""row""><input id=""localUrl"" readonly><button class=""pill teal"" id=""cpLocal"">Copy</button></div>
       </div>
       <div id=""toast"" class=""toast""></div>
+      <div id=""lanBox"" class=""box"" style=""display:none"">
+        <b style=""font-size:11px;color:var(--mute)"">OTHER DEVICES&#39; BROWSERS</b>
+        <div id=""lanState"" style=""font-size:12.5px""></div>
+        <div id=""lanCode"" style=""font:900 26px monospace;letter-spacing:5px;text-align:center""></div>
+        <div class=""row""><button class=""pill sun"" id=""lanBtn""></button><button class=""pill peach"" id=""lanOut"">Sign out all</button></div>
+      </div>
     </div>
 
     <div style=""display:flex;flex-direction:column;gap:14px"">
@@ -450,7 +562,11 @@ let lastQr = """";
 function say(m){ const t=$(""toast""); t.textContent=m; t.classList.add(""show""); }
 async function load(){
   try{
-    const r = await fetch(""/api/info""); const d = await r.json();
+    const r = await fetch(""/api/info"");
+    if (r.status === 401) { $(""pairBg"").classList.add(""open""); return; }
+    $(""pairBg"").classList.remove(""open"");
+    const d = await r.json();
+    loadLan();
     $(""subInfo"").textContent = `${d.name} (${d.os}) • Port 47821 & LAN ${location.host}`;
     $(""stateBadge"").textContent = d.phoneOnline ? ""● Phone online"" : (d.usbConnected ? ""🔌 USB Ready"" : ""Ready"");
     $(""stateBadge"").className = ""pill "" + (d.phoneOnline ? ""mint"" : (d.usbConnected ? ""sun"" : ""peach""));
@@ -485,6 +601,31 @@ async function load(){
     }
   } catch {}
 }
+let isLocal=false;
+async function loadLan(){
+  try{
+    const h=await(await fetch(""/api/hello"")).json(); isLocal=h.local;
+    $(""lanBox"").style.display=isLocal?"""":""none"";
+    for(const id of [""btnUsb"",""btnRelay"",""btnNewQr""]) $(id).style.display=isLocal?"""":""none"";
+    if(!isLocal) return;
+    const c=await(await fetch(""/api/code"")).json();
+    $(""lanState"").textContent=c.lan?(""On. Open ""+c.url+"" on the other device"" + (c.browsers?(""  ·  ""+c.browsers+"" browser(s) paired""):"""")):""Off. Only this computer can open the page."";
+    $(""lanCode"").textContent=c.lan?c.code:"""";
+    $(""lanBtn"").textContent=c.lan?""Turn off"":""Allow other devices"";
+    $(""lanBtn"").onclick=async()=>{await fetch(""/api/lan?on=""+(c.lan?0:1),{method:""POST""});loadLan()};
+    $(""lanOut"").onclick=async()=>{await fetch(""/api/signout"",{method:""POST""});loadLan()};
+  }catch{}
+}
+async function doPair(){
+  const code=$(""pairIn"").value.trim(); const m=$(""pairMsg"");
+  const r=await fetch(""/api/pair"",{method:""POST"",body:code});
+  m.classList.add(""show"");
+  if(r.ok){m.textContent=""✔ Connected"";$(""pairIn"").value="""";load();}
+  else if(r.status===429){const j=await r.json();m.textContent=""Too many tries. Wait ""+j.seconds+"" s."";}
+  else m.textContent=""Wrong or expired code. Look at the computer for the new code."";
+}
+$(""pairGo"").onclick=doPair;
+$(""pairIn"").onkeydown=e=>{if(e.key===""Enter"")doPair()};
 $(""cpLong"").onclick=async()=>{await navigator.clipboard.writeText($(""longUrl"").value);say(""✔ Web link copied"")};
 $(""cpLocal"").onclick=async()=>{await navigator.clipboard.writeText($(""localUrl"").value);say(""✔ Local Wi-Fi link copied"")};
 $(""btnUsb"").onclick=async()=>{const r=await(await fetch(""/api/usb"",{method:""POST""})).json();say(r.usbConnected?""✔ USB tunnel ready"":""No USB Android phone found"");load()};

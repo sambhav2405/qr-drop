@@ -134,6 +134,14 @@ public class MainWindow : Window
     readonly string cloudRelayPath;
     readonly RelayBridge relay;
     readonly WebHost web;
+    void BrowserAccess()
+    {
+        if (!web.LanOpen) web.SetLan(true);
+        var r = MessageBox.Show($"Other devices on this Wi-Fi can open:\n{web.LocalLanUrl()}\n\nTheir pairing code (valid 2 minutes): {web.PairCode()}\n\nOnly use this on a Wi-Fi you trust: the page is not encrypted.\n\nPress No to turn browser access OFF.",
+            "Browser access is ON", MessageBoxButton.YesNo, MessageBoxImage.Information);
+        if (r == MessageBoxResult.No) web.SetLan(false);
+    }
+
     readonly DispatcherTimer timer;
     int lastPhoneClipHash;
     int lastAutoSentHash;
@@ -159,6 +167,7 @@ public class MainWindow : Window
         relay.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
         relay.StatusChanged += msg => Dispatcher.BeginInvoke(() => SetStatus(msg));
         web = new WebHost(core, relay, () => cloudRelayEnabled, SetCloudRelay);
+        web.BrowserPaired += ua => Dispatcher.BeginInvoke(() => { try { tray.ShowBalloonTip(4000, "QR Drop", "A browser just connected with the code.", Forms.ToolTipIcon.Info); } catch { } });
         web.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
         try { web.Start(); } catch { }
 
@@ -409,6 +418,8 @@ public class MainWindow : Window
         tray.ContextMenuStrip.Items.Add("Show QR", null, (_, _) => ShowQr());
         tray.ContextMenuStrip.Items.Add("Received folder", null, (_, _) => Process.Start("explorer.exe", $"\"{core.Received}\""));
         tray.ContextMenuStrip.Items.Add("Open Web Portal", null, (_, _) => Process.Start(new ProcessStartInfo($"http://127.0.0.1:{WebHost.WebPort}/") { UseShellExecute = true }));
+        tray.ContextMenuStrip.Items.Add("Browser access (other devices)…", null, (_, _) => BrowserAccess());
+        tray.ContextMenuStrip.Items.Add("About / Developer", null, (_, _) => About.Show(this));
         tray.ContextMenuStrip.Items.Add("Check for update", null, (_, _) => Updater.Check(true));
         tray.ContextMenuStrip.Items.Add("Quit", null, (_, _) => { tray.Visible = false; web.Dispose(); relay.Dispose(); Application.Current.Shutdown(); });
         tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) ShowQr(); };
@@ -426,7 +437,7 @@ public class MainWindow : Window
         if (!RegisterHotKey(handle, 1, 0x0001 | 0x0002 | 0x4000, 'Q')) status.Text = "Ctrl+Alt+Q is used by another app";
 
         core.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
-        core.Connected += () => Dispatcher.BeginInvoke(() => status.Text = "✔ Phone connected");
+        core.Connected += () => Dispatcher.BeginInvoke(() => status.Text = "✔ Phone connected " + DateTime.Now.ToString("HH:mm"));
         core.Trust.Changed += () => Dispatcher.BeginInvoke(UpdateTrustedCount);
         core.ApprovePair = (id, name) => Dispatcher.Invoke(() =>
         {
@@ -1006,7 +1017,7 @@ public class MainWindow : Window
         progress.Text = activeText;
         progressBar.Visibility = string.IsNullOrEmpty(activeText) ? Visibility.Collapsed : Visibility.Visible;
 
-        bool phoneOnline = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(6);
+        bool phoneOnline = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(20);
         if (phoneOnline) { phoneState.Text = "● Online"; phoneBadge.Background = Mint; }
         else if (UsbBridge.Connected) { phoneState.Text = "🔌 USB ready"; phoneBadge.Background = Sun; }
         else if (cloudRelayEnabled) { phoneState.Text = "☁ Relay ready"; phoneBadge.Background = Sun; }

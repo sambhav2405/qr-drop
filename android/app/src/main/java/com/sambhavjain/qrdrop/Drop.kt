@@ -271,23 +271,48 @@ object Net {
         return Laptop(updatedHosts, t.port, token, t.fingerprint, name, o.optString("relay", t.relay))
     }
 
-    /** First address that answers (Wi-Fi, Hotspot, Tailscale, or USB cable 127.0.0.1). */
+    /** How long the last successful probe took, in ms (-1 = unknown). Shown as the link speed hint. */
+    @Volatile var lastRttMs = -1L
+
+    /**
+     * Asks every address of the laptop at the same time (Wi-Fi, hotspot, Tailscale, USB cable 127.0.0.1)
+     * and uses the one that answers first, which is the fastest path right now.
+     * One dead address (a VPN or virtual adapter) no longer holds everything up for 3 seconds each.
+     */
     fun reach(l: Laptop, context: Context? = null): String {
-        var last: Exception = java.io.IOException("no address")
-        for (host in hostOrder(l.hosts, context)) {
-            try {
-                val c = open(l, host, "/hello")
-                val code = c.responseCode
-                c.disconnect()
-                if (code == 401) throw SessionOver()
-                if (code == 200) return host
-            } catch (e: SessionOver) {
-                throw e
-            } catch (e: Exception) {
-                last = e
+        val hosts = hostOrder(l.hosts, context).distinct()
+        if (hosts.isEmpty()) throw java.io.IOException("no address")
+        val pool = Executors.newFixedThreadPool(minOf(hosts.size, 8))
+        val done = java.util.concurrent.ExecutorCompletionService<Pair<String, Long>>(pool)
+        try {
+            for (h in hosts) done.submit(java.util.concurrent.Callable {
+                val t0 = android.os.SystemClock.elapsedRealtime()
+                val c = openHost(l.fingerprint, h, l.port, "/hello", l.token, connectMs = 2000, readMs = 3000)
+                try {
+                    when (val code = c.responseCode) {
+                        200 -> h to (android.os.SystemClock.elapsedRealtime() - t0)
+                        401 -> throw SessionOver()
+                        else -> throw java.io.IOException("laptop answered $code")
+                    }
+                } finally { c.disconnect() }
+            })
+            var last: Exception = java.io.IOException("no address")
+            for (n in hosts.indices) {
+                val f = done.poll(6, TimeUnit.SECONDS) ?: break
+                try {
+                    val (h, ms) = f.get()
+                    lastRttMs = ms
+                    return h
+                } catch (e: java.util.concurrent.ExecutionException) {
+                    val cause = e.cause
+                    if (cause is SessionOver) throw cause
+                    if (cause is Exception) last = cause
+                }
             }
+            throw last
+        } finally {
+            pool.shutdownNow()
         }
-        throw last
     }
 
     fun inbox(l: Laptop, host: String, after: Long): JSONArray {
@@ -387,9 +412,19 @@ object Net {
     }
 }
 
+/** What the phone really knows about the laptop right now (not just "a QR was scanned once"). */
+enum class Link { NONE, CHECKING, LIVE, OFFLINE, RELAY }
+
 /** App state shared by the screen and the sending service. */
 object Drop {
     var laptop by mutableStateOf<Laptop?>(null)
+    var link by mutableStateOf(Link.NONE)
+    var linkHost by mutableStateOf("")
+    var linkMs by mutableStateOf(-1L)
+    var linkNote by mutableStateOf("")
+    fun setLink(state: Link, host: String = "", ms: Long = -1L, note: String = "") {
+        link = state; linkHost = host; linkMs = ms; linkNote = note
+    }
     var status by mutableStateOf("")
     var sending by mutableStateOf("")
     var fraction by mutableStateOf(-1f)
@@ -423,6 +458,7 @@ object Drop {
 
     fun connect(c: Context, l: Laptop?) {
         laptop = l
+        setLink(if (l == null) Link.NONE else Link.CHECKING)
         prefs(c).edit().putString("laptop", l?.link()).apply()
         if (l != null) {
             val idx = trusted.indexOfFirst { it.fingerprint == l.fingerprint }
@@ -647,6 +683,8 @@ class SendService : Service() {
                 }
                 sent++
                 retriedTrust = false
+                val liveHost = host.orEmpty()
+                main.post { Drop.setLink(Link.LIVE, liveHost, Net.lastRttMs) }
             } catch (e: SessionOver) {
                 val trusted = if (!retriedTrust && Drop.autoReconnectState.value) Drop.isTrusted(l.fingerprint) else null
                 if (trusted != null) {
@@ -680,7 +718,8 @@ class SendService : Service() {
                     }
                     error = relayTry.exceptionOrNull()?.message ?: "Relay send failed"
                 } else {
-                    error = "Not sent: ${out.label}. Same Wi-Fi, USB cable, or enable Encrypted Relay? (${e.message ?: e.javaClass.simpleName})"
+                    error = "Not sent: ${out.label}. Use the same Wi-Fi / hotspot / USB cable, turn on Encrypted Relay (internet, up to 12 MB), or tap “Other ways” for Bluetooth / Nearby. (${e.message ?: e.javaClass.simpleName})"
+                    main.post { Drop.setLink(Link.OFFLINE, note = "send failed") }
                 }
                 main.post { Drop.pending.add(out) }
                 break

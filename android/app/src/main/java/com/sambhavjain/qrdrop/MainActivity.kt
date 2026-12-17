@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
+import android.widget.Toast
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -198,6 +199,45 @@ class MainActivity : ComponentActivity() {
         Drop.pending.add(Out(text.take(80), text = text))
     }
 
+    /**
+     * When the laptop cannot be reached any other way, hand the waiting items to Android's own sharing,
+     * which carries them over Bluetooth, Nearby / Quick Share, NFC tap, e-mail or any chat app.
+     */
+    private fun shareVia(items: List<Out>) {
+        if (items.isEmpty()) { Toast.makeText(this, "Nothing waiting to send", Toast.LENGTH_SHORT).show(); return }
+        val uris = ArrayList(items.mapNotNull { it.uri }.filter { it.scheme == "content" })
+        val text = items.mapNotNull { it.text }.joinToString("\n")
+        val i = when {
+            uris.size > 1 -> Intent(Intent.ACTION_SEND_MULTIPLE).setType("*/*").putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            uris.size == 1 -> Intent(Intent.ACTION_SEND).setType(contentResolver.getType(uris[0]) ?: "*/*").putExtra(Intent.EXTRA_STREAM, uris[0])
+            else -> Intent(Intent.ACTION_SEND).setType("text/plain")
+        }
+        if (text.isNotEmpty()) i.putExtra(Intent.EXTRA_TEXT, text)
+        if (uris.isNotEmpty()) {
+            val clip = ClipData.newRawUri("files", uris[0])
+            uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
+            i.clipData = clip
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { startActivity(Intent.createChooser(i, "Send via Bluetooth, Nearby, apps…")) }
+            .onFailure { Toast.makeText(this, "No app can send these", Toast.LENGTH_LONG).show() }
+    }
+
+    /** Re-checks the real connection right now, so the screen never shows a stale "Connected". */
+    private fun checkNow() {
+        val l = Drop.laptop ?: return
+        Drop.setLink(Link.CHECKING)
+        Thread {
+            val r = runCatching { Net.reach(l, this) }
+            runOnUiThread {
+                val h = r.getOrNull()
+                if (h != null) Drop.setLink(Link.LIVE, h, Net.lastRttMs)
+                else Drop.setLink(Link.OFFLINE, note = r.exceptionOrNull()?.message?.take(60) ?: "laptop not reachable")
+            }
+            Inbox.wake()
+        }.start()
+    }
+
     private fun connected(l: Laptop) {
         Drop.connect(this, l)
         Drop.status = "Connecting…"
@@ -205,10 +245,12 @@ class MainActivity : ComponentActivity() {
             val result = runCatching { Net.reach(l) }
             runOnUiThread {
                 if (result.isSuccess) {
+                    Drop.setLink(Link.LIVE, result.getOrNull().orEmpty(), Net.lastRttMs)
                     Drop.status = "✔ Connected to ${l.name}"
                     clipWanted = true
                     if (hasWindowFocus()) { clipWanted = false; autoSend() }
                 } else {
+                    Drop.setLink(Link.OFFLINE, note = "laptop not reachable")
                     Drop.status = "Could not reach the laptop. Use the same Wi-Fi or hotspot, and allow QR Drop in Windows Firewall."
                 }
             }
@@ -443,15 +485,20 @@ class MainActivity : ComponentActivity() {
                         Column(Modifier.weight(1f)) {
                             Text("QR Drop", fontSize = 26.sp, fontWeight = FontWeight.Black, color = Coral)
                             Text(
-                                if (laptop != null) "Connected · ${laptop.hosts.firstOrNull().orEmpty()}" else "Phone & laptop, both ways",
-                                fontSize = 12.sp, color = Mute, maxLines = 1, overflow = TextOverflow.Ellipsis
+                                if (laptop == null) "Phone & laptop, both ways" else when (Drop.link) {
+                                    Link.LIVE -> "Connected · ${Drop.linkHost}" + (if (Drop.linkMs >= 0) " · ${Drop.linkMs} ms" else "")
+                                    Link.RELAY -> "Via internet (encrypted relay)"
+                                    Link.OFFLINE -> "Not connected · ${Drop.linkNote.ifEmpty { "laptop not reachable" }}"
+                                    else -> "Checking connection…"
+                                },
+                                fontSize = 12.sp, color = if (laptop != null && Drop.link == Link.OFFLINE) Coral else Mute, maxLines = 1, overflow = TextOverflow.Ellipsis
                             )
                         }
                         if (laptop != null) {
                             val isTr = Drop.isTrusted(laptop.fingerprint) != null
                             Row(
                                 Modifier.clip(RoundedCornerShape(50))
-                                    .background(Mint)
+                                    .background(if (Drop.link == Link.OFFLINE) Peach else Mint)
                                     .clickable {
                                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         showConnectionDialog = true
@@ -459,7 +506,7 @@ class MainActivity : ComponentActivity() {
                                     .padding(horizontal = 12.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(Modifier.size(8.dp).clip(CircleShape).background(Teal))
+                                Box(Modifier.size(8.dp).clip(CircleShape).background(when (Drop.link) { Link.LIVE, Link.RELAY -> Teal; Link.OFFLINE -> Coral; else -> Sun }))
                                 Spacer(Modifier.width(6.dp))
                                 Text("${laptop.name}${if (isTr) " 🔐" else ""}", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
@@ -655,6 +702,8 @@ class MainActivity : ComponentActivity() {
                                             Drop.send(context, items)
                                         }
                                     }
+                                    Spacer(Modifier.height(6.dp))
+                                    Pill("📡 Other ways: Bluetooth, Nearby, apps", Sun, Ink, Modifier.fillMaxWidth()) { shareVia(Drop.pending.toList()) }
                                     if (Drop.pending.any { it.uri != null }) {
                                         Spacer(Modifier.height(6.dp))
                                         Pill("🤖 Shrink < 20 MB & Send for Agent", Teal, Color.White, Modifier.fillMaxWidth()) {
@@ -852,9 +901,16 @@ class MainActivity : ComponentActivity() {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
                                         Text("QR Drop v$verName", fontWeight = FontWeight.Bold)
-                                        Text("Check GitHub releases for app updates", fontSize = 12.sp, color = Mute)
+                                        Text("Made by Sambhav Jain", fontSize = 12.sp, color = Mute)
                                     }
                                     Pill("Check update", Peach, Ink) { Updater.check(this@MainActivity, "qr-drop", "QRDrop.apk", byHand = true) }
+                                }
+                                fun open(u: String, action: String = Intent.ACTION_VIEW) =
+                                    runCatching { context.startActivity(Intent(action, Uri.parse(u))) }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton({ open("mailto:" + "jainsambhav877" + "@" + "gmail.com", Intent.ACTION_SENDTO) }) { Text("Email", fontSize = 12.sp) }
+                                    TextButton({ open("https://sambhav2405.github.io/apps/") }) { Text("All apps", fontSize = 12.sp) }
+                                    TextButton({ open("https://github.com/sambhav2405/qr-drop") }) { Text("Source", fontSize = 12.sp) }
                                 }
                             }
                         }
@@ -911,7 +967,17 @@ class MainActivity : ComponentActivity() {
                 title = { Text(laptop.name, fontWeight = FontWeight.Black) },
                 text = {
                     Column {
-                        Text(laptop.hosts.joinToString(", "), color = Mute, fontSize = 13.sp)
+                        Text(
+                            when (Drop.link) {
+                                Link.LIVE -> "Connected via ${Drop.linkHost}" + (if (Drop.linkMs >= 0) " (${Drop.linkMs} ms)" else "")
+                                Link.RELAY -> "Reachable only through the encrypted internet relay"
+                                Link.OFFLINE -> "Not reachable right now: ${Drop.linkNote.ifEmpty { "laptop asleep, off, or on another network" }}"
+                                else -> "Checking connection…"
+                            },
+                            fontWeight = FontWeight.Bold, color = if (Drop.link == Link.OFFLINE) Coral else Ink, fontSize = 13.sp
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text("Addresses: " + laptop.hosts.joinToString(", "), color = Mute, fontSize = 12.sp)
                         Spacer(Modifier.height(8.dp))
                         Text(if (trustedEntry != null) "This laptop is trusted for safe quick reconnect on your Wi-Fi." else "Tip: Save this laptop as trusted so you don’t have to scan QR after 30 minutes.")
                     }
@@ -924,8 +990,11 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 dismissButton = {
-                    TextButton({ showConnectionDialog = false; Drop.connect(context, null); Drop.status = "Disconnected" }) {
-                        Text("Disconnect", color = Coral)
+                    Row {
+                        TextButton({ checkNow() }) { Text("Check now") }
+                        TextButton({ showConnectionDialog = false; Drop.connect(context, null); Drop.status = "Disconnected" }) {
+                            Text("Disconnect", color = Coral)
+                        }
                     }
                 }
             )
