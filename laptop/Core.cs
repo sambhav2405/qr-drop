@@ -198,6 +198,17 @@ public class Core
     public readonly Outbox Outbox = new();
     public readonly TrustStore Trust;
     public Func<string, string, bool> ApprovePair;
+    public class PhoneInfo { public string Id, Name; public DateTime Seen; }
+    /// Every phone that has asked for its things lately (by its own id), so the laptop can show a device list and send to one.
+    public readonly ConcurrentDictionary<string, PhoneInfo> Phones = new();
+    void Touch(Dictionary<string, string> q)
+    {
+        var d = q.GetValueOrDefault("d");
+        if (string.IsNullOrEmpty(d) || d.Length > 64) return;
+        var n = q.GetValueOrDefault("dn") ?? "Phone";
+        Phones.AddOrUpdate(d, _ => new PhoneInfo { Id = d, Name = n.Length > 40 ? n[..40] : n, Seen = DateTime.UtcNow },
+            (_, p) => { p.Seen = DateTime.UtcNow; return p; });
+    }
     public DateTime PhoneSeen;   // last time a phone asked for its things
     public readonly ConcurrentDictionary<string, Progress> Active = new();
     public event Action<Item> Arrived;
@@ -205,6 +216,7 @@ public class Core
     X509Certificate2 cert;
     string fingerprint;
     public string Fingerprint => fingerprint;
+    public X509Certificate2 Cert => cert;
     public string RelaySecret { get; private set; }
     readonly object nameGate = new();
     string batch;
@@ -396,12 +408,18 @@ public class Core
 
     void Serve(TcpClient client)
     {
+        client.ReceiveTimeout = client.SendTimeout = 60000;
+        ServeStream(client.GetStream(), client);
+    }
+
+    /// One conversation with a phone over any byte pipe (a TCP socket, or a Bluetooth link): TLS with our certificate on top.
+    public void ServeStream(Stream raw, IDisposable owner)
+    {
         try
         {
-            using (client)
+            using (owner)
             {
-                client.ReceiveTimeout = client.SendTimeout = 60000;
-                using var tls = new SslStream(client.GetStream());
+                using var tls = new SslStream(raw);
                 tls.AuthenticateAsServer(cert, false, false);
                 using var input = new BufferedStream(tls, 1 << 16);
                 var request = ReadLine(input).Split(' ');
@@ -425,8 +443,9 @@ public class Core
                 long.TryParse(query.GetValueOrDefault("ttl"), out var ttl);
                 ttl = Math.Clamp(ttl, 0, 366L * 24 * 3600);
 
-                if (request[0] == "GET" && parts[0] == "/inbox") Inbox(tls, query.GetValueOrDefault("after"));
-                else if (request[0] == "GET" && parts[0] == "/file") SendFile(tls, query.GetValueOrDefault("id"));
+                Touch(query);
+                if (request[0] == "GET" && parts[0] == "/inbox") Inbox(tls, query.GetValueOrDefault("after"), query.GetValueOrDefault("d"));
+                else if (request[0] == "GET" && parts[0] == "/file") SendFile(tls, query.GetValueOrDefault("id"), query.GetValueOrDefault("d"));
                 else if (request[0] == "GET" && parts[0] == "/hello") { PhoneSeen = DateTime.UtcNow; Connected?.Invoke(); Reply(tls, 200, "{\"ok\":true}"); }
                 else if (request[0] == "POST" && parts[0] == "/pair") Pair(input, tls, head);
                 else if (request[0] == "POST" && parts[0] == "/text") Text(input, tls, head, ttl);
@@ -438,27 +457,27 @@ public class Core
             or FormatException or OverflowException or UnauthorizedAccessException) { }
     }
 
-    void Inbox(Stream output, string after)
+    void Inbox(Stream output, string after, string device)
     {
         long.TryParse(after, out var id);
         PhoneSeen = DateTime.UtcNow;
-        var waiting = Outbox.After(id);
+        var waiting = Outbox.After(id, string.IsNullOrEmpty(device) ? null : device);
         Reply(output, 200, JsonSerializer.Serialize(waiting.Select(i => new { id = i.Id, kind = i.Kind, name = i.Name, size = i.Size, text = i.Text })));
-        foreach (var item in waiting.Where(i => i.Kind == "text" && !i.Delivered)) Outbox.Delivered(item);
+        foreach (var item in waiting.Where(i => i.Kind == "text" && (!i.Delivered || (device != null && !i.DeliveredTo.Contains(device))))) Outbox.Delivered(item, string.IsNullOrEmpty(device) ? null : device);
     }
 
     // Only files the person picked on this laptop can be asked for, by number; the phone never names a path.
-    void SendFile(Stream output, string rawId)
+    void SendFile(Stream output, string rawId, string device)
     {
         long.TryParse(rawId, out var id);
-        var item = Outbox.File(id);
+        var item = Outbox.File(id, string.IsNullOrEmpty(device) ? null : device);
         if (item == null || !File.Exists(item.FilePath)) { Reply(output, 404, "{\"error\":\"gone\"}"); return; }
         using var file = new FileStream(item.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         long length = file.Length;
         output.Write(Encoding.ASCII.GetBytes($"HTTP/1.1 200 X\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"));
         CopyExact(file, output, length, new byte[1 << 17], _ => { Session.Touch(); PhoneSeen = DateTime.UtcNow; });
         output.Flush();
-        Outbox.Delivered(item);
+        Outbox.Delivered(item, string.IsNullOrEmpty(device) ? null : device);
     }
 
     static JsonDocument ReadJson(Stream input, Dictionary<string, string> head, int maxBytes = 8192)

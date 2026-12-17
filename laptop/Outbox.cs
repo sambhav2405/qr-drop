@@ -13,6 +13,8 @@ public class OutItem
     public long Size;
     public bool Delivered;
     public bool AutoClip;
+    public string Target;                       // null = every phone; otherwise one phone's id
+    public HashSet<string> DeliveredTo = new();  // phones that already took it
 }
 
 public class Outbox
@@ -22,6 +24,8 @@ public class Outbox
     readonly List<OutItem> items = new();
     long last;
     public int Version { get; private set; }
+    /// Who new items are for: null = every connected phone, otherwise one phone's id (set by the "Send to" chooser).
+    public volatile string Target;
 
     void Add(OutItem item)
     {
@@ -29,6 +33,7 @@ public class Outbox
         {
             // ids are times, so they keep rising after a restart
             item.Id = last = Math.Max(last + 1, DateTime.UtcNow.Ticks);
+            item.Target = Target;
             items.Add(item);
             Version++;
         }
@@ -97,9 +102,9 @@ public class Outbox
     }
 
     public List<OutItem> Snapshot() { lock (gate) return Live().AsEnumerable().Reverse().ToList(); }
-    public List<OutItem> After(long id) { lock (gate) return Live().Where(i => i.Id > id).ToList(); }
-    public OutItem File(long id) { lock (gate) return Live().FirstOrDefault(i => i.Id == id && i.Kind == "file"); }
-    public void Delivered(OutItem item) { lock (gate) { item.Delivered = true; Version++; } }
+    public List<OutItem> After(long id, string device = null) { lock (gate) return Live().Where(i => i.Id > id && (i.Target == null || device == null || i.Target == device)).ToList(); }
+    public OutItem File(long id, string device = null) { lock (gate) return Live().FirstOrDefault(i => i.Id == id && i.Kind == "file" && (i.Target == null || device == null || i.Target == device)); }
+    public void Delivered(OutItem item, string device = null) { lock (gate) { item.Delivered = true; if (device != null) item.DeliveredTo.Add(device); Version++; } }
     public void Remove(long id) { lock (gate) { items.RemoveAll(i => i.Id == id); Version++; } }
     public void Clear() { lock (gate) { items.Clear(); Version++; } }
 }

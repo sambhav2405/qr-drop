@@ -49,6 +49,7 @@ public sealed class WebHost : IDisposable
         }
         return pairCode;
     }
+    public string CertShort => core.Fingerprint[..16];
     public int CodeSecondsLeft() => Math.Max(0, (int)(CodeLife - (DateTime.UtcNow - pairCodeUtc)).TotalSeconds);
 
     public void SetLan(bool on)
@@ -58,6 +59,13 @@ public sealed class WebHost : IDisposable
         try { if (on) File.WriteAllText(lanFlag, "1"); else if (File.Exists(lanFlag)) File.Delete(lanFlag); } catch { }
         if (!on) browserKeys.Clear();
         Stop(); Start();
+    }
+
+    string PairQr()
+    {
+        if (!LanOpen) return "";
+        using var code = new QRCodeGenerator().CreateQrCode(LocalLanUrl() + "#c=" + PairCode(), QRCodeGenerator.ECCLevel.M);
+        return new SvgQRCode(code).GetGraphic(4, "#4A2A22", "#FFFFFF", drawQuietZones: true);
     }
 
     public void SignOutBrowsers() => browserKeys.Clear();
@@ -101,7 +109,7 @@ public sealed class WebHost : IDisposable
         foreach (var old in browserKeys.Where(k => DateTime.UtcNow - k.Value > KeyLife).Select(k => k.Key).ToList()) browserKeys.TryRemove(old, out _);
         BrowserPaired?.Invoke(head.GetValueOrDefault("user-agent") ?? "a browser");
         WriteReply(stream, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes("{\"ok\":true}"),
-            $"Set-Cookie: qdk={key}; Path=/; HttpOnly; SameSite=Strict; Max-Age={(int)KeyLife.TotalSeconds}\r\n");
+            $"Set-Cookie: qdk={key}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={(int)KeyLife.TotalSeconds}\r\n");
     }
 
     public WebHost(Core core, RelayBridge relay, Func<bool> getRelay, Action<bool> setRelay)
@@ -119,24 +127,39 @@ public sealed class WebHost : IDisposable
     public string LocalLanUrl()
     {
         var ip = Core.LocalIps().FirstOrDefault() ?? "127.0.0.1";
-        return $"http://{ip}:{WebPort}/";
+        return $"https://{ip}:{TlsPort}/";
     }
 
+    public const int TlsPort = 47823;
+    TcpListener tlsListener;
+
+    // Port 47822 (plain) only ever answers this computer. Other devices use 47823, which is always encrypted (TLS, the same
+    // certificate the apps already pin) and needs the pairing code.
     public void Start()
     {
         if (listener != null) return;
         cts = new CancellationTokenSource();
-        listener = new TcpListener(LanOpen ? IPAddress.Any : IPAddress.Loopback, WebPort);
+        listener = new TcpListener(IPAddress.Loopback, WebPort);
         listener.Start();
-        var token = cts.Token;
+        Accept(listener, false, cts.Token);
+        if (LanOpen)
+        {
+            tlsListener = new TcpListener(IPAddress.Any, TlsPort);
+            tlsListener.Start();
+            Accept(tlsListener, true, cts.Token);
+        }
+    }
+
+    void Accept(TcpListener l, bool tls, CancellationToken token)
+    {
         new Thread(() =>
         {
             while (!token.IsCancellationRequested)
             {
                 try
                 {
-                    var client = listener.AcceptTcpClient();
-                    Task.Factory.StartNew(() => Serve(client), TaskCreationOptions.LongRunning);
+                    var client = l.AcceptTcpClient();
+                    Task.Factory.StartNew(() => Serve(client, tls), TaskCreationOptions.LongRunning);
                 }
                 catch { if (token.IsCancellationRequested) break; }
             }
@@ -188,14 +211,20 @@ public sealed class WebHost : IDisposable
     static void WriteJson(Stream s, int code, object obj) =>
         WriteReply(s, code, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(JsonSerializer.Serialize(obj)));
 
-    void Serve(TcpClient client)
+    void Serve(TcpClient client, bool tls)
     {
         try
         {
             using (client)
             {
                 client.ReceiveTimeout = client.SendTimeout = 60000;
-                using var stream = client.GetStream();
+                Stream stream = client.GetStream();
+                if (tls)
+                {
+                    var ssl = new System.Net.Security.SslStream(stream);
+                    ssl.AuthenticateAsServer(core.Cert, false, false);
+                    stream = ssl;
+                }
                 using var input = new BufferedStream(stream, 1 << 16);
                 var reqLine = ReadLine(input).Split(' ');
                 if (reqLine.Length < 2) return;
@@ -221,7 +250,7 @@ public sealed class WebHost : IDisposable
                 if (method == "GET" && path == "/api/hello") { WriteJson(stream, 200, new { name = Environment.MachineName, local, paired = local || KeyOk(head) }); return; }
                 if (!local && !(method == "GET" && (path == "/" || path == "/web")) && !KeyOk(head))
                 { WriteJson(stream, 401, new { error = "pair first" }); return; }
-                if (local && method == "GET" && path == "/api/code") { WriteJson(stream, 200, new { code = PairCode(), seconds = CodeSecondsLeft(), lan = LanOpen, browsers = BrowserCount, url = LocalLanUrl() }); return; }
+                if (local && method == "GET" && path == "/api/code") { WriteJson(stream, 200, new { code = PairCode(), seconds = CodeSecondsLeft(), lan = LanOpen, browsers = BrowserCount, url = LocalLanUrl(), qrSvg = PairQr(), cert = core.Fingerprint[..16] }); return; }
                 if (local && method == "POST" && path == "/api/lan") { SetLan(query.GetValueOrDefault("on") == "1"); WriteJson(stream, 200, new { lan = LanOpen }); return; }
                 if (local && method == "POST" && path == "/api/signout") { SignOutBrowsers(); WriteJson(stream, 200, new { ok = true }); return; }
                 if (method == "GET" && (path == "/" || path == "/web")) { WriteReply(stream, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(HtmlPage())); return; }
@@ -422,7 +451,8 @@ public sealed class WebHost : IDisposable
     {
         cts?.Cancel();
         try { listener?.Stop(); } catch { }
-        listener = null;
+        try { tlsListener?.Stop(); } catch { }
+        listener = null; tlsListener = null;
     }
 
     public void Dispose()
@@ -514,6 +544,8 @@ textarea{width:100%;min-height:80px;border:1.5px solid rgba(74,42,34,.12);border
         <b style=""font-size:11px;color:var(--mute)"">OTHER DEVICES&#39; BROWSERS</b>
         <div id=""lanState"" style=""font-size:12.5px""></div>
         <div id=""lanCode"" style=""font:900 26px monospace;letter-spacing:5px;text-align:center""></div>
+        <div id=""lanQr"" class=""qr"" style=""display:none""></div>
+        <div id=""lanCert"" style=""font-size:11px;color:var(--mute);text-align:center""></div>
         <div class=""row""><button class=""pill sun"" id=""lanBtn""></button><button class=""pill peach"" id=""lanOut"">Sign out all</button></div>
       </div>
     </div>
@@ -611,6 +643,8 @@ async function loadLan(){
     const c=await(await fetch(""/api/code"")).json();
     $(""lanState"").textContent=c.lan?(""On. Open ""+c.url+"" on the other device"" + (c.browsers?(""  ·  ""+c.browsers+"" browser(s) paired""):"""")):""Off. Only this computer can open the page."";
     $(""lanCode"").textContent=c.lan?c.code:"""";
+    $(""lanQr"").style.display=c.lan?"""":""none""; $(""lanQr"").innerHTML=c.qrSvg||"""";
+    $(""lanCert"").textContent=c.lan?(""The browser will warn once about the certificate. It is correct if it starts with ""+c.cert):"""";
     $(""lanBtn"").textContent=c.lan?""Turn off"":""Allow other devices"";
     $(""lanBtn"").onclick=async()=>{await fetch(""/api/lan?on=""+(c.lan?0:1),{method:""POST""});loadLan()};
     $(""lanOut"").onclick=async()=>{await fetch(""/api/signout"",{method:""POST""});loadLan()};
@@ -625,6 +659,7 @@ async function doPair(){
   else m.textContent=""Wrong or expired code. Look at the computer for the new code."";
 }
 $(""pairGo"").onclick=doPair;
+{const m=location.hash.match(/c=(\d{6})/); if(m){$(""pairIn"").value=m[1]; history.replaceState(null,"""",location.pathname); setTimeout(doPair,300);}}
 $(""pairIn"").onkeydown=e=>{if(e.key===""Enter"")doPair()};
 $(""cpLong"").onclick=async()=>{await navigator.clipboard.writeText($(""longUrl"").value);say(""✔ Web link copied"")};
 $(""cpLocal"").onclick=async()=>{await navigator.clipboard.writeText($(""localUrl"").value);say(""✔ Local Wi-Fi link copied"")};

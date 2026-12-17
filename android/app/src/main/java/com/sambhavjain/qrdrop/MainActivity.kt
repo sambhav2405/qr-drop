@@ -238,8 +238,18 @@ class MainActivity : ComponentActivity() {
         }.start()
     }
 
+    /** asks once for Bluetooth, so the laptop can also be reached over Bluetooth when there is no Wi-Fi */
+    private fun askBluetoothOnce() {
+        if (Build.VERSION.SDK_INT < 31 || BtProxy.hasPermission(this)) return
+        val p = getSharedPreferences("drop", MODE_PRIVATE)
+        if (p.getBoolean("btAsked", false)) return
+        p.edit().putBoolean("btAsked", true).apply()
+        runCatching { requestPermissions(arrayOf(android.Manifest.permission.BLUETOOTH_CONNECT), 77) }
+    }
+
     private fun connected(l: Laptop) {
         Drop.connect(this, l)
+        askBluetoothOnce()
         Drop.status = "Connecting…"
         Thread {
             val result = runCatching { Net.reach(l) }

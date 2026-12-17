@@ -108,6 +108,24 @@ public class MainWindow : Window
     readonly StackPanel outList = new();
     TextBlock phoneState;
     Border phoneBadge;
+    System.Windows.Controls.ComboBox sendTo;
+    string phoneListKey = "";
+
+    // keeps the "Send to" chooser in step with the phones that really answered in the last minute
+    void RefreshPhoneList()
+    {
+        var live = core.Phones.Values.Where(p => DateTime.UtcNow - p.Seen < TimeSpan.FromMinutes(1)).OrderBy(p => p.Name).ToList();
+        var key = string.Join("|", live.Select(p => p.Id + p.Name));
+        if (key == phoneListKey) return;
+        phoneListKey = key;
+        var keep = core.Outbox.Target;
+        sendTo.Items.Clear();
+        sendTo.Items.Add(new ComboBoxItem { Content = live.Count > 1 ? $"Everyone ({live.Count})" : "Everyone", Tag = null });
+        foreach (var p in live) sendTo.Items.Add(new ComboBoxItem { Content = p.Name, Tag = p.Id });
+        var sel = sendTo.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == keep);
+        sendTo.SelectedItem = sel ?? sendTo.Items[0];   // a phone that left goes back to Everyone
+        sendTo.Visibility = live.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+    }
     int shownOut = -1;
     readonly List<(TextBlock, Item)> timers = new();
     readonly Forms.NotifyIcon tray;
@@ -134,10 +152,11 @@ public class MainWindow : Window
     readonly string cloudRelayPath;
     readonly RelayBridge relay;
     readonly WebHost web;
+    BtBridge bt;
     void BrowserAccess()
     {
         if (!web.LanOpen) web.SetLan(true);
-        var r = MessageBox.Show($"Other devices on this Wi-Fi can open:\n{web.LocalLanUrl()}\n\nTheir pairing code (valid 2 minutes): {web.PairCode()}\n\nOnly use this on a Wi-Fi you trust: the page is not encrypted.\n\nPress No to turn browser access OFF.",
+        var r = MessageBox.Show($"Other devices on this Wi-Fi can open:\n{web.LocalLanUrl()}\n\nTheir pairing code (valid 2 minutes): {web.PairCode()}\n\nThe connection is encrypted. Your browser will warn once about the certificate: that is normal. Continue only if it starts with {web.CertShort}.\n\nPress No to turn browser access OFF.",
             "Browser access is ON", MessageBoxButton.YesNo, MessageBoxImage.Information);
         if (r == MessageBoxResult.No) web.SetLan(false);
     }
@@ -170,6 +189,7 @@ public class MainWindow : Window
         web.BrowserPaired += ua => Dispatcher.BeginInvoke(() => { try { tray.ShowBalloonTip(4000, "QR Drop", "A browser just connected with the code.", Forms.ToolTipIcon.Info); } catch { } });
         web.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
         try { web.Start(); } catch { }
+        try { bt = new BtBridge(core); _ = bt.StartAsync(); } catch { }
 
         var grid = new Grid { Margin = new Thickness(16) };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(345) });
@@ -350,7 +370,11 @@ public class MainWindow : Window
         };
         DockPanel.SetDock(phoneBadge, Dock.Right);
         sendHead.Children.Add(phoneBadge);
-        sendHead.Children.Add(Text("Send to phone", 18, Ink, FontWeights.Black));
+        sendTo = new System.Windows.Controls.ComboBox { MinWidth = 120, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center, ToolTip = "Who gets the next things you send" };
+        sendTo.SelectionChanged += (_, _) => core.Outbox.Target = sendTo.SelectedItem is ComboBoxItem it && it.Tag is string id ? id : null;
+        DockPanel.SetDock(sendTo, Dock.Right);
+        sendHead.Children.Add(sendTo);
+        sendHead.Children.Add(Text("Send to", 18, Ink, FontWeights.Black));
         send.Children.Add(sendHead);
 
         var sendRow = new WrapPanel();
@@ -419,9 +443,10 @@ public class MainWindow : Window
         tray.ContextMenuStrip.Items.Add("Received folder", null, (_, _) => Process.Start("explorer.exe", $"\"{core.Received}\""));
         tray.ContextMenuStrip.Items.Add("Open Web Portal", null, (_, _) => Process.Start(new ProcessStartInfo($"http://127.0.0.1:{WebHost.WebPort}/") { UseShellExecute = true }));
         tray.ContextMenuStrip.Items.Add("Browser access (other devices)…", null, (_, _) => BrowserAccess());
+        tray.ContextMenuStrip.Items.Add("Bluetooth status", null, (_, _) => MessageBox.Show(bt == null ? "Bluetooth is not available on this computer." : (bt.State == "ready" ? "Bluetooth is ready. Pair your phone once in Windows Bluetooth settings, then the app can also use Bluetooth when there is no Wi-Fi." : "Bluetooth: " + bt.State), "QR Drop"));
         tray.ContextMenuStrip.Items.Add("About / Developer", null, (_, _) => About.Show(this));
         tray.ContextMenuStrip.Items.Add("Check for update", null, (_, _) => Updater.Check(true));
-        tray.ContextMenuStrip.Items.Add("Quit", null, (_, _) => { tray.Visible = false; web.Dispose(); relay.Dispose(); Application.Current.Shutdown(); });
+        tray.ContextMenuStrip.Items.Add("Quit", null, (_, _) => { tray.Visible = false; web.Dispose(); bt?.Dispose(); relay.Dispose(); Application.Current.Shutdown(); });
         tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) ShowQr(); };
 
         Closing += (_, e) => { e.Cancel = true; Hide(); };
@@ -1017,6 +1042,7 @@ public class MainWindow : Window
         progress.Text = activeText;
         progressBar.Visibility = string.IsNullOrEmpty(activeText) ? Visibility.Collapsed : Visibility.Visible;
 
+        RefreshPhoneList();
         bool phoneOnline = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(20);
         if (phoneOnline) { phoneState.Text = "● Online"; phoneBadge.Background = Mint; }
         else if (UsbBridge.Connected) { phoneState.Text = "🔌 USB ready"; phoneBadge.Background = Sun; }

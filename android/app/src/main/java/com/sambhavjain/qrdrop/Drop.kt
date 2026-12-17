@@ -202,9 +202,21 @@ object Net {
         }.getOrDefault(false)
     }
 
-    private fun hostOrder(base: List<String>, context: Context?): List<String> = buildList {
-        addAll(base)
-        if (isUsbPlugged(context) && "127.0.0.1" !in this) add("127.0.0.1")
+    private val badUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    fun markBad(host: String?) { if (!host.isNullOrEmpty()) badUntil[host] = System.currentTimeMillis() + 30_000 }
+    @Volatile var devId = ""
+    @Volatile var devName = android.os.Build.MODEL ?: "Phone"
+    private fun who() = if (devId.isEmpty()) "" else "&d=" + java.net.URLEncoder.encode(devId, "UTF-8") + "&dn=" + java.net.URLEncoder.encode(devName, "UTF-8")
+
+    private fun hostOrder(base: List<String>, context: Context?): List<String> {
+        val all = buildList {
+            addAll(base)
+            if (isUsbPlugged(context) && "127.0.0.1" !in this) add("127.0.0.1")
+            if (BtProxy.active) add(BtProxy.HOST)
+        }
+        val now = System.currentTimeMillis()
+        val (bad, good) = all.partition { (badUntil[it] ?: 0L) > now }
+        return good + bad
     }
 
     fun findPinnedHost(t: TrustedLaptop, context: Context? = null, allowSubnetScan: Boolean = false): String {
@@ -280,6 +292,10 @@ object Net {
      * One dead address (a VPN or virtual adapter) no longer holds everything up for 3 seconds each.
      */
     fun reach(l: Laptop, context: Context? = null): String {
+        if (context != null) {
+            devId = Drop.deviceId(context)
+            BtProxy.ensure(context, l.name, l.port)
+        }
         val hosts = hostOrder(l.hosts, context).distinct()
         if (hosts.isEmpty()) throw java.io.IOException("no address")
         val pool = Executors.newFixedThreadPool(minOf(hosts.size, 8))
@@ -287,7 +303,9 @@ object Net {
         try {
             for (h in hosts) done.submit(java.util.concurrent.Callable {
                 val t0 = android.os.SystemClock.elapsedRealtime()
-                val c = openHost(l.fingerprint, h, l.port, "/hello", l.token, connectMs = 2000, readMs = 3000)
+                val slow = h == BtProxy.HOST // Bluetooth needs a few seconds to open and negotiate
+                val c = openHost(l.fingerprint, h, l.port, "/hello" + (if (devId.isEmpty()) "" else "?" + who().drop(1)), l.token,
+                    connectMs = if (slow) 9000 else 2000, readMs = if (slow) 12000 else 3000)
                 try {
                     when (val code = c.responseCode) {
                         200 -> h to (android.os.SystemClock.elapsedRealtime() - t0)
@@ -298,7 +316,7 @@ object Net {
             })
             var last: Exception = java.io.IOException("no address")
             for (n in hosts.indices) {
-                val f = done.poll(6, TimeUnit.SECONDS) ?: break
+                val f = done.poll(if (BtProxy.active) 14L else 6L, TimeUnit.SECONDS) ?: break
                 try {
                     val (h, ms) = f.get()
                     lastRttMs = ms
@@ -316,7 +334,7 @@ object Net {
     }
 
     fun inbox(l: Laptop, host: String, after: Long): JSONArray {
-        val c = open(l, host, "/inbox?after=$after")
+        val c = open(l, host, "/inbox?after=$after" + who())
         try {
             val code = c.responseCode
             if (code == 401) throw SessionOver()
@@ -329,7 +347,7 @@ object Net {
 
     /** Saves into Download/QRDrop. Returns null when the laptop no longer has the file. */
     fun download(context: Context, l: Laptop, host: String, id: Long, name: String, size: Long, progress: (Long) -> Unit): Uri? {
-        val c = open(l, host, "/file?id=$id")
+        val c = open(l, host, "/file?id=$id" + who())
         try {
             val code = c.responseCode
             if (code == 401) throw SessionOver()
@@ -665,6 +683,7 @@ class SendService : Service() {
         var host: String? = null
         var error: String? = null
         var retriedTrust = false
+        var switched = false
         while (true) {
             val out = Drop.queue.poll() ?: break
             var l = Drop.laptop ?: run { error = "Scan the QR first"; null } ?: break
@@ -683,6 +702,7 @@ class SendService : Service() {
                 }
                 sent++
                 retriedTrust = false
+                switched = false
                 val liveHost = host.orEmpty()
                 main.post { Drop.setLink(Link.LIVE, liveHost, Net.lastRttMs) }
             } catch (e: SessionOver) {
@@ -706,6 +726,14 @@ class SendService : Service() {
                 main.post { Drop.pending.add(out) }
                 break
             } catch (e: Exception) {
+                // the road we used broke (Wi-Fi left, cable pulled): remember it, ask again and try the next best road once
+                Net.markBad(host)
+                if (host != null && !switched) {
+                    switched = true
+                    host = null
+                    Drop.queue.add(out)
+                    continue
+                }
                 if (Drop.cloudRelayState.value && l.relay.isNotEmpty()) {
                     val relayTry = runCatching {
                         main.post { Drop.sending = "🔐 ${out.label}"; Drop.fraction = -1f }
