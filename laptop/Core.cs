@@ -129,6 +129,16 @@ public class Ledger
 
     public void Forget(string id) { lock (gate) { items.RemoveAll(i => i.Id == id); Save(); } }
 
+    public int ClearOld()
+    {
+        lock (gate)
+        {
+            int removed = items.RemoveAll(i => i.State is "deleted" or "gone");
+            if (removed > 0) Save();
+            return removed;
+        }
+    }
+
     public void CancelTimer(string id)
     {
         lock (gate) { foreach (var i in items.Where(i => i.Id == id)) i.Expires = null; Save(); }
@@ -187,7 +197,13 @@ public class Session
     public void Reset() { lock (gate) token = null; }
 }
 
-public class Progress { public string Name; public long Done, Total; }
+public class Progress
+{
+    public string Name;
+    public long Done, Total;
+    public DateTime StartedAt = DateTime.UtcNow;
+    public CancellationTokenSource Cts;
+}
 
 public class Core
 {
@@ -209,7 +225,43 @@ public class Core
         Phones.AddOrUpdate(d, _ => new PhoneInfo { Id = d, Name = n.Length > 40 ? n[..40] : n, Seen = DateTime.UtcNow },
             (_, p) => { p.Seen = DateTime.UtcNow; return p; });
     }
+    public bool AutoSortReceived;
+    public static string CategoryFolder(string fileName)
+    {
+        var ext = Path.GetExtension(fileName ?? "").ToLowerInvariant();
+        if (ext is ".jpg" or ".jpeg" or ".png" or ".webp" or ".gif" or ".bmp" or ".heic" or ".svg") return "Photos";
+        if (ext is ".mp4" or ".mkv" or ".mov" or ".avi" or ".webm" or ".m4v") return "Videos";
+        if (ext is ".pdf" or ".doc" or ".docx" or ".xls" or ".xlsx" or ".ppt" or ".pptx" or ".txt" or ".md" or ".csv") return "Documents";
+        if (ext is ".mp3" or ".wav" or ".m4a" or ".flac" or ".ogg" or ".aac") return "Audio";
+        if (ext is ".apk" or ".xapk") return "APKs";
+        if (ext is ".zip" or ".rar" or ".7z" or ".tar" or ".gz") return "Archives";
+        return "Other";
+    }
     public DateTime PhoneSeen;   // last time a phone asked for its things
+    public string LastRoute = ""; // Wi-Fi, USB, Bluetooth
+    public DateTime LastRouteAt;
+    public void NoteRoute(string route) { if (!string.IsNullOrEmpty(route)) { LastRoute = route; LastRouteAt = DateTime.UtcNow; } }
+    public void CancelAllTransfers()
+    {
+        foreach (var p in Active.Values)
+            try { p.Cts?.Cancel(); } catch { }
+    }
+    public static bool IsPublicNetwork()
+    {
+        try
+        {
+            var t = Type.GetTypeFromCLSID(new Guid("DCB00C01-570F-4A9B-8D69-199FDBA5723B"));
+            if (t == null) return false;
+            dynamic mgr = Activator.CreateInstance(t);
+            foreach (dynamic net in mgr.GetNetworks(1)) // NLM_ENUM_NETWORK_CONNECTED
+            {
+                int cat = (int)net.GetCategory(); // 0 = Public, 1 = Private, 2 = Domain
+                if (cat == 0) return true;
+            }
+        }
+        catch { }
+        return false;
+    }
     public readonly ConcurrentDictionary<string, Progress> Active = new();
     public event Action<Item> Arrived;
     public event Action Connected;
@@ -231,7 +283,18 @@ public class Core
         Data = Path.Combine(root, "data");
         Partial = Path.Combine(Data, "partial");
         foreach (var d in new[] { Received, Data, Partial }) Directory.CreateDirectory(d);
-        foreach (var old in Directory.GetFiles(Partial)) File.Delete(old); // our own half uploads
+        foreach (var old in Directory.GetFiles(Partial))
+        {
+            var fn = Path.GetFileName(old);
+            // Keep resumable chunks (r_*) up to 24h so interrupted large transfers can resume!
+            if (fn.StartsWith("r_") && DateTime.UtcNow - File.GetLastWriteTimeUtc(old) < TimeSpan.FromHours(24)) continue;
+            try { File.Delete(old); } catch { }
+        }
+        // Quietly prune old screenshot snips (>7 days) so disk stays clean
+        var snipDir = Path.Combine(Data, "snips");
+        if (Directory.Exists(snipDir))
+            foreach (var f in Directory.GetFiles(snipDir))
+                try { if (DateTime.UtcNow - File.GetLastWriteTimeUtc(f) > TimeSpan.FromDays(7)) File.Delete(f); } catch { }
         Ledger = new Ledger(Data, Received);
         Trust = new TrustStore(Data);
     }
@@ -409,11 +472,12 @@ public class Core
     void Serve(TcpClient client)
     {
         client.ReceiveTimeout = client.SendTimeout = 60000;
-        ServeStream(client.GetStream(), client);
+        var route = client.Client.RemoteEndPoint is IPEndPoint ep && IPAddress.IsLoopback(ep.Address) ? "USB" : "Wi-Fi";
+        ServeStream(client.GetStream(), client, route);
     }
 
     /// One conversation with a phone over any byte pipe (a TCP socket, or a Bluetooth link): TLS with our certificate on top.
-    public void ServeStream(Stream raw, IDisposable owner)
+    public void ServeStream(Stream raw, IDisposable owner, string route = "Bluetooth")
     {
         try
         {
@@ -444,12 +508,16 @@ public class Core
                 ttl = Math.Clamp(ttl, 0, 366L * 24 * 3600);
 
                 Touch(query);
-                if (request[0] == "GET" && parts[0] == "/inbox") Inbox(tls, query.GetValueOrDefault("after"), query.GetValueOrDefault("d"));
-                else if (request[0] == "GET" && parts[0] == "/file") SendFile(tls, query.GetValueOrDefault("id"), query.GetValueOrDefault("d"));
-                else if (request[0] == "GET" && parts[0] == "/hello") { PhoneSeen = DateTime.UtcNow; Connected?.Invoke(); Reply(tls, 200, "{\"ok\":true}"); }
-                else if (request[0] == "POST" && parts[0] == "/pair") Pair(input, tls, head);
-                else if (request[0] == "POST" && parts[0] == "/text") Text(input, tls, head, ttl);
-                else if (request[0] == "POST" && parts[0] == "/upload") Upload(input, tls, head, query.GetValueOrDefault("name"), query.GetValueOrDefault("rel"), ttl, query.GetValueOrDefault("loc"));
+                var senderId = query.GetValueOrDefault("d");
+                var forwardTo = query.GetValueOrDefault("to");
+                if (request[0] == "GET" && parts[0] == "/inbox") { NoteRoute(route); Inbox(tls, query.GetValueOrDefault("after"), senderId); }
+                else if (request[0] == "GET" && parts[0] == "/peers") { NoteRoute(route); ListPeers(tls, senderId); }
+                else if (request[0] == "GET" && parts[0] == "/file") { NoteRoute(route); SendFile(tls, query.GetValueOrDefault("id"), senderId); }
+                else if (request[0] == "GET" && parts[0] == "/hello") { PhoneSeen = DateTime.UtcNow; NoteRoute(route); Connected?.Invoke(); Reply(tls, 200, "{\"ok\":true}"); }
+                else if (request[0] == "POST" && parts[0] == "/pair") { NoteRoute(route); Pair(input, tls, head); }
+                else if (request[0] == "POST" && parts[0] == "/text") { NoteRoute(route); Text(input, tls, head, ttl, forwardTo, senderId); }
+                else if (request[0] == "POST" && parts[0] == "/upload") { NoteRoute(route); Upload(input, tls, head, query.GetValueOrDefault("name"), query.GetValueOrDefault("rel"), ttl, query.GetValueOrDefault("loc"), query.GetValueOrDefault("id"), query.GetValueOrDefault("offset"), query.GetValueOrDefault("total"), forwardTo, senderId); }
+                else if (request[0] == "GET" && parts[0] == "/upload/status") { NoteRoute(route); UploadStatus(tls, query.GetValueOrDefault("id")); }
                 else Reply(tls, 404, "{\"error\":\"path\"}");
             }
         }
@@ -544,44 +612,105 @@ public class Core
         catch (JsonException) { Reply(output, 400, "{\"error\":\"bad\"}"); }
     }
 
-    void Text(Stream input, Stream output, Dictionary<string, string> head, long ttl)
+    void ListPeers(Stream output, string callerId)
+    {
+        var others = Phones.Values
+            .Where(p => DateTime.UtcNow - p.Seen < TimeSpan.FromMinutes(1) && (string.IsNullOrEmpty(callerId) || p.Id != callerId))
+            .OrderBy(p => p.Name)
+            .Select(p => new { id = p.Id, name = p.Name })
+            .ToList();
+        Reply(output, 200, JsonSerializer.Serialize(others));
+    }
+
+    void Text(Stream input, Stream output, Dictionary<string, string> head, long ttl, string forwardTo = null, string senderId = null)
     {
         var body = new MemoryStream();
         CopyBody(input, head, body, _ => { if (body.Length > 1 << 20) throw new IOException("text too big"); });
         var text = Encoding.UTF8.GetString(body.ToArray());
         if (string.IsNullOrWhiteSpace(text)) { Reply(output, 400, "{\"error\":\"empty\"}"); return; }
         bool link = Regex.IsMatch(text.Trim(), "^https?://\\S+$", RegexOptions.IgnoreCase);
-        var item = Ledger.Add(new Item { Kind = link ? "link" : "text", Text = link ? text.Trim() : text }, ttl);
+        var clean = link ? text.Trim() : text;
+        var item = Ledger.Add(new Item { Kind = link ? "link" : "text", Text = clean }, ttl);
+        if (!string.IsNullOrEmpty(forwardTo)) Outbox.AddTextFor(clean, forwardTo, senderId);
         Arrived?.Invoke(item);
         Reply(output, 200, "{\"ok\":true}");
     }
 
-    void Upload(Stream input, Stream output, Dictionary<string, string> head, string rawName, string rawRel, long ttl, string locationBatch)
+    static string CleanResumeId(string raw)
+    {
+        if (string.IsNullOrEmpty(raw) || raw.Length < 8 || raw.Length > 64) return null;
+        return Regex.IsMatch(raw, "^[a-zA-Z0-9_-]+$") ? raw : null;
+    }
+
+    void UploadStatus(Stream output, string rawId)
+    {
+        var rid = CleanResumeId(rawId);
+        if (rid == null) { Reply(output, 400, "{\"error\":\"bad id\"}"); return; }
+        var p = Path.Combine(Partial, "r_" + rid);
+        long off = File.Exists(p) ? new FileInfo(p).Length : 0;
+        Reply(output, 200, JsonSerializer.Serialize(new { offset = off }));
+    }
+
+    void Upload(Stream input, Stream output, Dictionary<string, string> head, string rawName, string rawRel, long ttl, string locationBatch, string rawResumeId = null, string rawOffset = null, string rawTotal = null, string forwardTo = null, string senderId = null)
     {
         var relParts = SafeRelParts(rawRel, rawName);
-        var name = relParts[^1];
-        long total = long.TryParse(head.GetValueOrDefault("content-length"), out var t) ? t : -1;
+        var rid = CleanResumeId(rawResumeId);
+        long.TryParse(rawOffset, out var offset);
+        long chunkLen = long.TryParse(head.GetValueOrDefault("content-length"), out var cl) ? cl : -1;
+        long.TryParse(rawTotal, out var rt);
+        long total = rt > 0 ? rt : chunkLen;
         if (total > new DriveInfo(Path.GetPathRoot(Received)).AvailableFreeSpace - (200L << 20)) { Reply(output, 507, "{\"error\":\"disk full\"}"); return; }
-        var id = Guid.NewGuid().ToString("N");
-        var part = Path.Combine(Partial, id);
-        var progress = Active[id] = new Progress { Name = string.Join("/", relParts), Total = total };
+
+        bool resumable = rid != null && rt > 0;
+        var key = resumable ? "r_" + rid : Guid.NewGuid().ToString("N");
+        var part = Path.Combine(Partial, key);
+        using var cts = new CancellationTokenSource();
+        var progress = Active[key] = new Progress { Name = string.Join("/", relParts), Done = resumable ? Math.Max(0, offset) : 0, Total = total, StartedAt = DateTime.UtcNow, Cts = cts };
+        bool completed = false;
         try
         {
-            using (var file = new FileStream(part, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 17))
-                CopyBody(input, head, file, n => { progress.Done += n; Session.Touch(); });
-            var item = CommitReceivedFile(part, relParts, ttl, locationBatch);
-            Arrived?.Invoke(item);
-            Reply(output, 200, "{\"ok\":true}");
+            var mode = resumable ? FileMode.OpenOrCreate : FileMode.CreateNew;
+            using (var file = new FileStream(part, mode, FileAccess.Write, FileShare.None, 1 << 17))
+            {
+                if (resumable)
+                {
+                    if (offset < 0 || offset > file.Length) { Reply(output, 409, JsonSerializer.Serialize(new { error = "offset", expected = file.Length })); return; }
+                    file.SetLength(offset);
+                    file.Seek(offset, SeekOrigin.Begin);
+                }
+                CopyBody(input, head, file, n => { cts.Token.ThrowIfCancellationRequested(); progress.Done += n; Session.Touch(); });
+                completed = !resumable || file.Length >= rt;
+            }
+            if (completed)
+            {
+                var item = CommitReceivedFile(part, relParts, ttl, locationBatch);
+                if (!string.IsNullOrEmpty(forwardTo))
+                {
+                    var fullPath = Ledger.PathOf(item);
+                    if (!string.IsNullOrEmpty(fullPath)) Outbox.AddFileFor(fullPath, item.Name, forwardTo, senderId);
+                }
+                Arrived?.Invoke(item);
+                Reply(output, 200, "{\"ok\":true,\"done\":true}");
+            }
+            else
+            {
+                long nextOff = File.Exists(part) ? new FileInfo(part).Length : 0;
+                Reply(output, 200, JsonSerializer.Serialize(new { ok = true, done = false, offset = nextOff }));
+            }
         }
+        catch (OperationCanceledException) { }
         finally
         {
-            Active.TryRemove(id, out _);
-            if (File.Exists(part)) File.Delete(part);
+            Active.TryRemove(key, out _);
+            if (!resumable && File.Exists(part)) try { File.Delete(part); } catch { }
+            else if (resumable && completed && File.Exists(part)) try { File.Delete(part); } catch { }
         }
     }
 
     public Item CommitReceivedFile(string partFile, List<string> relParts, long ttl = 0, string locationBatch = null)
     {
+        if (AutoSortReceived && relParts.Count == 1)
+            relParts = new List<string> { CategoryFolder(relParts[0]), relParts[0] };
         var name = relParts[^1];
         string final;
         string displayRel;

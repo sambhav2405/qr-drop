@@ -3,7 +3,7 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <UseWPF>true</UseWPF>
-    <Version>3.0</Version>
+    <Version>3.4</Version>
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
@@ -15,6 +15,7 @@
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <Resource Include="app.ico" />
+    <EmbeddedResource Include="..\android\app\src\main\assets\p2p.html" LogicalName="p2p.html" />
     <EmbeddedResource Include="..\android\app\build\outputs\apk\release\app-release.apk" LogicalName="QRDrop.apk" />
   </ItemGroup>
 </Project>

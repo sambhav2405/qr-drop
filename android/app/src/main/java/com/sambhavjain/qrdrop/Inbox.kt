@@ -84,7 +84,7 @@ object Inbox {
         var misses = 0
         while (visible || bgActive) {
             val inFg = visible
-            if (!inFg) Updater.notifyIfAvailable(context, "qr-drop", "QRDrop.apk")
+            if (!inFg && !BuildConfig.IS_PLAY) Updater.notifyIfAvailable(context, "qr-drop", "QRDrop.apk")
             val l = Drop.laptop
             val onLan = inFg || hasLocalNetwork(context)
             var relayUsed = false
@@ -94,6 +94,11 @@ object Inbox {
                     if (host == null && Drop.link != Link.LIVE) main.post { if (Drop.laptop == l) Drop.setLink(Link.CHECKING) }
                     val h = host ?: Net.reach(l, context).also { host = it }
                     collect(context, l, h)
+                    NetLink.stopIfIdle() // the laptop is close again: no need for the internet
+                    if (inFg) {
+                        val peers = Net.peers(l, h)
+                        main.post { Drop.updatePeers(peers) }
+                    }
                     misses = 0
                     val ms = Net.lastRttMs
                     main.post { if (Drop.laptop == l) Drop.setLink(Link.LIVE, h, ms) }
@@ -121,6 +126,8 @@ object Inbox {
                 } catch (e: Exception) {
                     host = null // laptop asleep or out of range
                     misses++
+                    // wait there too, so the laptop can send over the internet after its owner said OK
+                    if (inFg && misses >= 2) NetLink.start(context, l)
                     if (Drop.cloudRelayState.value && l.relay.isNotEmpty()) {
                         relayUsed = true
                         pollRelay(context, l)
@@ -163,7 +170,7 @@ object Inbox {
         }
     }
 
-    private fun deliverText(context: Context, l: Laptop, text: String) {
+    fun deliverText(context: Context, l: Laptop, text: String) {
         val inBg = !visible
         main.post {
             runCatching {
@@ -179,7 +186,7 @@ object Inbox {
         }
     }
 
-    private fun deliverFile(context: Context, l: Laptop, name: String, uri: Uri?) {
+    fun deliverFile(context: Context, l: Laptop, name: String, uri: Uri?) {
         val inBg = !visible
         main.post {
             if (uri == null) Drop.status = "$name is no longer on the laptop"

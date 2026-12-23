@@ -223,6 +223,7 @@ class SyncService : Service() {
         private const val ACTION_STOP = "com.sambhavjain.qrdrop.STOP_SYNC"
 
         fun hasPhotoPermission(context: Context): Boolean {
+            if (BuildConfig.IS_PLAY) return false
             val perm = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
             else Manifest.permission.READ_EXTERNAL_STORAGE
             return ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED

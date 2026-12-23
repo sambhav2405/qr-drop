@@ -11,6 +11,7 @@ namespace QRDrop;
 public static class Setup
 {
     public static bool IsSetup =>
+        !Packaged.Is &&
         !string.Equals(Path.GetFileName(Environment.ProcessPath), "QRDrop.exe", StringComparison.OrdinalIgnoreCase);
 
     // "--test <dir>" installs into <dir> and leaves the firewall, autostart and real shortcuts alone.
@@ -62,6 +63,7 @@ public static class Setup
 
     public static void RegisterContextMenu(string exe, bool enable = true)
     {
+        if (Packaged.Is) return;
         try
         {
             var sendTo = Environment.GetFolderPath(Environment.SpecialFolder.SendTo);
@@ -97,6 +99,7 @@ public static class Setup
 
     public static bool IsContextMenuEnabled()
     {
+        if (Packaged.Is) return false;
         using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Classes\*\shell\QRDropSend");
         return k != null;
     }
@@ -115,6 +118,7 @@ public static class Setup
     /// Runs elevated. Only ever touches rules for this very exe.
     public static int Firewall()
     {
+        if (Packaged.Is) return 0;
         var exe = Environment.ProcessPath;
         Netsh($"advfirewall firewall delete rule name=all program=\"{exe}\"");
         return Netsh($"advfirewall firewall add rule name=\"QR Drop\" dir=in action=allow program=\"{exe}\" protocol=TCP localport={Core.Port},{WebHost.WebPort} remoteip=localsubnet profile=any");

@@ -1,8 +1,17 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val isPlayStore = (project.findProperty("playStore")?.toString()?.toBoolean() == true)
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { load(it) }
+}
+
 android {
     namespace = "com.sambhavjain.qrdrop"
     compileSdk = 36
@@ -10,21 +19,44 @@ android {
         applicationId = "com.sambhavjain.qrdrop"
         minSdk = 29
         targetSdk = 36
-        versionCode = 21
-        versionName = "3.0"
+        versionCode = 24
+        versionName = "3.4"
+        buildConfigField("boolean", "IS_PLAY", isPlayStore.toString())
+    }
+    signingConfigs {
+        if (keystorePropsFile.exists()) {
+            create("upload") {
+                storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
+                storePassword = keystoreProps.getProperty("storePassword")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+            }
+        }
+    }
+    sourceSets {
+        if (isPlayStore) {
+            getByName("release").manifest.srcFile("src/play/AndroidManifest.xml")
+        }
     }
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
-            // personal app, installed by cable: the local debug key is enough
-            signingConfig = signingConfigs.getByName("debug")
+            // Google Play builds use the dedicated upload keystore; direct cable APK keeps debug key.
+            signingConfig = if (isPlayStore && keystorePropsFile.exists()) {
+                signingConfigs.getByName("upload")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     lint { checkReleaseBuilds = false }
 }
 dependencies {

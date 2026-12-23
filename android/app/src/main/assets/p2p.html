@@ -1,0 +1,226 @@
+<!DOCTYPE html><meta charset="utf-8"><title>QR Drop link engine</title><script>
+"use strict";
+// Direct encrypted link between QR Drop devices on different networks (WebRTC). Same protocol as the web page.
+// The laptop app runs this as "host" (in a hidden Edge window), the phone app as "client" (in a WebView).
+const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt"];
+const RTC = { iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] }] };
+const enc = t => new TextEncoder().encode(t), dec = b => new TextDecoder().decode(b);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const hex = b => Array.from(new Uint8Array(b)).map(x => x.toString(16).padStart(2, "0")).join("");
+const rand = n => hex(crypto.getRandomValues(new Uint8Array(n)));
+const b64 = u => { let s = ""; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode.apply(null, u.subarray(i, i + 32768)); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+
+// ---- the two apps that host this engine ----
+const KEY = new URLSearchParams(location.hash.slice(1)).get("k") || "";
+const api = (path, opt = {}) => fetch("/api/p2p/" + path, { ...opt, headers: { "X-Engine": KEY } }).then(r => { if (!r.ok) throw new Error("app " + r.status); return r; });
+const B = window.Android ? {
+  config: async () => JSON.parse(Android.config()),
+  outbox: async () => JSON.parse(Android.outbox()),
+  read: async (it, off, len) => unb64(Android.read(String(it.id), off, len)),
+  delivered: async id => Android.delivered(String(id)),
+  recvStart: async (name, size, kind) => Android.recvStart(name, size, kind),
+  recvChunk: async (t, u) => { if (!Android.recvChunk(t, b64(u))) throw new Error("cannot save"); },
+  recvEnd: async (t, ok) => Android.recvEnd(t, ok),
+  status: (text, f) => Android.status(text, f)
+} : {
+  config: () => api("config").then(r => r.json()),
+  outbox: peer => api("outbox?peer=" + encodeURIComponent(peer)).then(r => r.json()),
+  read: async (it, off, len) => new Uint8Array(await (await api(`read?id=${it.id}&off=${off}&len=${len}`)).arrayBuffer()),
+  delivered: (id, peer) => api(`delivered?id=${id}&peer=${encodeURIComponent(peer)}`, { method: "POST" }),
+  recvStart: (name, size, kind) => api(`recv-start?kind=${kind}&size=${size}&name=${encodeURIComponent(name)}`, { method: "POST" }).then(r => r.text()),
+  recvChunk: (t, u) => api("recv-chunk?t=" + t, { method: "POST", body: u }),
+  recvEnd: (t, ok) => api(`recv-end?t=${t}&ok=${ok ? 1 : 0}`, { method: "POST" }),
+  status: (text, f) => api(`status?f=${f}&text=${encodeURIComponent(text)}`, { method: "POST" }).catch(() => {})
+};
+
+let cfg, key, inTopic, outTopic, links = [];
+const seen = new Set();
+
+// ---- signalling: AES-256-GCM messages over two public MQTT brokers ----
+async function derive(fp, secret) {
+  const sha = async s => hex(await crypto.subtle.digest("SHA-256", enc(s)));
+  const up = "qd1_" + (await sha(`up|${fp}|${secret}`)).slice(0, 32);
+  const down = "qd1_" + (await sha(`down|${fp}|${secret}`)).slice(0, 32);
+  const k = await crypto.subtle.importKey("raw", await crypto.subtle.digest("SHA-256", enc(`key|${fp}|${secret}`)), "AES-GCM", false, ["encrypt", "decrypt"]);
+  return { up, down, k };
+}
+async function seal(msg) {
+  const meta = enc(JSON.stringify({ kind: "rtc", name: "", ttl: 0, id: rand(12) })), body = enc(JSON.stringify({ ...msg, at: Date.now() }));
+  const plain = new Uint8Array(4 + meta.length + body.length);
+  new DataView(plain.buffer).setUint32(0, meta.length); plain.set(meta, 4); plain.set(body, 4 + meta.length);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain));
+  const out = new Uint8Array(13 + sealed.length); out[0] = 1; out.set(iv, 1); out.set(sealed, 13); return out;
+}
+async function open(frame) {
+  if (frame.length < 33 || frame[0] !== 1) return null;
+  try {
+    const p = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: frame.slice(1, 13) }, key, frame.slice(13)));
+    const n = new DataView(p.buffer).getUint32(0), meta = JSON.parse(dec(p.slice(4, 4 + n)));
+    if (seen.has(meta.id)) return null;
+    seen.add(meta.id);
+    return meta.kind === "rtc" ? JSON.parse(dec(p.slice(4 + n))) : null;
+  } catch { return null; }
+}
+const mqStr = t => { const b = enc(t); return [b.length >> 8, b.length & 255, ...b]; };
+function mqPacket(type, body) {
+  const len = []; let n = body.length;
+  do { let d = n % 128; n = Math.floor(n / 128); len.push(n ? d | 128 : d); } while (n);
+  const out = new Uint8Array(1 + len.length + body.length);
+  out.set([type, ...len]); out.set(body, 1 + len.length); return out;
+}
+function mqOpen(url) {
+  const link = { ws: null, up: false };
+  const start = () => {
+    let buf = new Uint8Array(0), ping;
+    const ws = link.ws = new WebSocket(url, "mqtt"); ws.binaryType = "arraybuffer";
+    ws.onopen = () => ws.send(mqPacket(0x10, [...mqStr("MQTT"), 4, 2, 0, 60, ...mqStr("qd" + rand(8))]));
+    ws.onmessage = e => {
+      const add = new Uint8Array(e.data), all = new Uint8Array(buf.length + add.length);
+      all.set(buf); all.set(add, buf.length); buf = all;
+      for (;;) {
+        let n = 0, mul = 1, i = 1;
+        for (;;) { if (i >= buf.length) return; n += (buf[i] & 127) * mul; mul *= 128; if (!(buf[i++] & 128)) break; }
+        if (buf.length < i + n) return;
+        const type = buf[0] >> 4, body = buf.slice(i, i + n); buf = buf.slice(i + n);
+        if (type === 2) ws.send(mqPacket(0x82, [0, 1, ...mqStr(inTopic), 0]));
+        else if (type === 9) { link.up = true; ping = setInterval(() => ws.readyState === 1 && ws.send(new Uint8Array([0xC0, 0])), 30000); }
+        else if (type === 3) open(body.slice(2 + (body[0] << 8 | body[1]))).then(m => m && onSignal(m)).catch(e => console.warn(e.message));
+      }
+    };
+    ws.onclose = () => { link.up = false; clearInterval(ping); setTimeout(start, 3000); };
+  };
+  start();
+  return link;
+}
+async function signal(msg) {
+  const frame = await seal(msg);
+  for (const l of links) if (l.up && l.ws.readyState === 1) l.ws.send(mqPacket(0x30, [...mqStr(outTopic), ...frame]));
+}
+function gathered(p) {
+  return new Promise(done => {
+    if (p.iceGatheringState === "complete") return done();
+    setTimeout(done, 3000);
+    p.addEventListener("icegatheringstatechange", () => p.iceGatheringState === "complete" && done());
+  });
+}
+
+// ---- peers ----
+const peers = new Map(); // sid -> { pc, dc }
+function drop(sid) { const x = peers.get(sid); if (!x) return; peers.delete(sid); x.pc.close(); }
+async function onSignal(m) {
+  if (Math.abs(Date.now() - m.at) > 120000) return;
+  if (cfg.role === "host" && m.type === "offer") {
+    const sid = String(m.sid || "web");
+    drop(sid);
+    if (peers.size >= 8) drop(peers.keys().next().value);
+    const pc = new RTCPeerConnection(RTC), x = { pc, dc: null };
+    peers.set(sid, x);
+    pc.ondatachannel = e => wire(sid, x, e.channel);
+    await pc.setRemoteDescription({ type: "offer", sdp: m.sdp });
+    await pc.setLocalDescription(await pc.createAnswer());
+    await gathered(pc);
+    if (peers.get(sid) === x) await signal({ type: "answer", sid, sdp: pc.localDescription.sdp });
+  } else if (cfg.role === "client" && m.type === "answer") {
+    const x = peers.get(m.sid);
+    if (x && x.pc.signalingState === "have-local-offer") await x.pc.setRemoteDescription({ type: "answer", sdp: m.sdp });
+  }
+}
+async function offer() {
+  for (const sid of [...peers.keys()]) drop(sid);
+  const sid = cfg.id + "." + rand(4), pc = new RTCPeerConnection(RTC), x = { pc, dc: null };
+  peers.set(sid, x);
+  wire(sid, x, pc.createDataChannel("drop"));
+  await pc.setLocalDescription(await pc.createOffer());
+  await gathered(pc);
+  if (peers.get(sid) === x) await signal({ type: "offer", sid, sdp: pc.localDescription.sdp });
+}
+
+// ---- data channel: header {kind,name,size,id}, then bytes; the receiver answers {ack:id} ----
+function wire(sid, x, ch) {
+  ch.binaryType = "arraybuffer";
+  let incoming = null, queue = Promise.resolve(), peerId = "web-" + sid;
+  const waiting = new Map(), sent = new Set();
+  let pumping = false;
+  const finish = async () => {
+    const f = incoming; incoming = null;
+    await flush(f);
+    await B.recvEnd(f.token, f.got === f.size);
+    ch.send(JSON.stringify({ ack: f.id }));
+    B.status("Received " + f.name, 1);
+  };
+  const flush = async f => {
+    if (!f.parts.length) return;
+    const u = new Uint8Array(await new Blob(f.parts).arrayBuffer()); f.parts = []; f.pending = 0;
+    await B.recvChunk(f.token, u);
+  };
+  const handle = async data => {
+    if (typeof data === "string") {
+      let h; try { h = JSON.parse(data); } catch { return; }
+      if (h.hello !== undefined) { peerId = String(h.hello); return; }
+      if (h.ack !== undefined) { const w = waiting.get(h.ack); if (w) w(); return; }
+      const size = Math.max(0, +h.size || 0), name = String(h.name || "file"), kind = h.kind === "text" ? "text" : "file";
+      incoming = { id: h.id ?? 0, name, size, got: 0, parts: [], pending: 0, token: await B.recvStart(name, size, kind) };
+      if (!size) await finish();
+    } else if (incoming) {
+      incoming.parts.push(data); incoming.pending += data.byteLength; incoming.got += data.byteLength;
+      if (incoming.pending >= 512 * 1024) { await flush(incoming); B.status("Receiving " + incoming.name, incoming.got / incoming.size); }
+      if (incoming.got >= incoming.size) await finish();
+    }
+  };
+  ch.onmessage = e => { queue = queue.then(() => handle(e.data)).catch(err => { B.status("Receive failed: " + err.message, -1); ch.close(); }); };
+  const send = async it => {
+    const bytes = it.kind === "text" ? enc(it.text) : null, size = bytes ? bytes.length : it.size;
+    const acked = new Promise((ok, no) => { waiting.set(it.id, ok); ch.addEventListener("close", () => no(new Error("connection lost")), { once: true }); });
+    acked.catch(() => {});
+    ch.send(JSON.stringify({ kind: it.kind, name: it.name || "", size, id: it.id }));
+    const STEP = 256 * 1024, PART = 64 * 1024;
+    for (let at = 0; at < size; at += STEP) {
+      const chunk = bytes ? bytes.subarray(at, at + STEP) : await B.read(it, at, Math.min(STEP, size - at));
+      if (!chunk.length) throw new Error("file changed while sending");
+      for (let i = 0; i < chunk.length; i += PART) {
+        while (ch.bufferedAmount > 4 * 1024 * 1024) { if (ch.readyState !== "open") throw new Error("connection lost"); await sleep(20); }
+        ch.send(chunk.slice(i, i + PART));
+      }
+      if (it.kind !== "text") B.status("Sending " + it.name, Math.min(1, (at + chunk.length) / size));
+    }
+    await acked; waiting.delete(it.id);
+    await B.delivered(it.id, peerId);
+    B.status("Sent " + (it.name || "text"), 1);
+  };
+  const pump = async () => {
+    if (pumping || ch.readyState !== "open") return;
+    pumping = true;
+    try { for (const it of await B.outbox(peerId)) if (!sent.has(it.id)) { await send(it); sent.add(it.id); } }
+    catch (e) { B.status("Send failed: " + e.message, -1); ch.close(); }
+    pumping = false;
+  };
+  ch.onopen = () => {
+    x.dc = ch;
+    if (cfg.role === "client") ch.send(JSON.stringify({ hello: cfg.id }));
+    B.status("Direct internet link ready", -2);
+    const t = setInterval(() => ch.readyState === "open" ? pump() : clearInterval(t), 1500);
+  };
+  ch.onclose = () => { if (peers.get(sid) === x) { drop(sid); B.status("Internet link closed", -3); } };
+}
+
+(async () => {
+  cfg = await B.config();
+  const d = await derive(cfg.fp, cfg.relay);
+  key = d.k;
+  inTopic = "qrdrop/" + (cfg.role === "host" ? d.up : d.down);
+  outTopic = "qrdrop/" + (cfg.role === "host" ? d.down : d.up);
+  links = BROKERS.map(mqOpen);
+  if (cfg.role === "client") {
+    let tries = 0;
+    for (;;) {
+      if (![...peers.values()].some(x => x.dc && x.dc.readyState === "open") && links.some(l => l.up)) {
+        await offer().catch(e => console.warn(e.message));
+        if (++tries === 3) B.status("No direct path yet. Some mobile networks block it; try another network or the same Wi-Fi.", -1);
+        await sleep(12000);
+      } else await sleep(1000);
+    }
+  } else setInterval(() => B.config().catch(() => {}), 5000); // tells the app the engine is alive
+})();
+</script>

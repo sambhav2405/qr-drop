@@ -25,6 +25,7 @@ public static class Updater
 
     public static void Watch()
     {
+        if (Packaged.Is) return;
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(20) };
         timer.Tick += (_, _) => Check(false);
         timer.Start();
@@ -34,6 +35,11 @@ public static class Updater
     /// byHand: the person pressed the button, so say something even when there is nothing new.
     public static async void Check(bool byHand)
     {
+        if (Packaged.Is)
+        {
+            if (byHand) MessageBox.Show("This copy comes from the Microsoft Store. The Store updates it for you.", "QR Drop");
+            return;
+        }
         if (busy) return;
         if (!byHand && DateTime.UtcNow - lastCheckUtc < TimeSpan.FromMinutes(10)) return;
         busy = true;

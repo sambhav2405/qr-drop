@@ -13,7 +13,9 @@ public class OutItem
     public long Size;
     public bool Delivered;
     public bool AutoClip;
+    public bool NetOk;                           // the person agreed to send this one over the internet
     public string Target;                       // null = every phone; otherwise one phone's id
+    public string Exclude;                      // sender phone id when forwarded phone->phone (prevents echo)
     public HashSet<string> DeliveredTo = new();  // phones that already took it
 }
 
@@ -64,6 +66,31 @@ public class Outbox
         if (info.Exists) Add(new OutItem { Kind = "file", Name = (displayName ?? info.Name).Replace('\\', '/'), FilePath = info.FullName, Size = info.Length });
     }
 
+    public void AddTextFor(string text, string targetId, string excludeId)
+    {
+        if (string.IsNullOrWhiteSpace(text) || text.Length > 500_000) return;
+        lock (gate)
+        {
+            var item = new OutItem { Kind = "text", Text = text, Target = targetId == "all" ? null : targetId, Exclude = excludeId };
+            item.Id = last = Math.Max(last + 1, DateTime.UtcNow.Ticks);
+            items.Add(item);
+            Version++;
+        }
+    }
+
+    public void AddFileFor(string path, string displayName, string targetId, string excludeId)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists) return;
+        lock (gate)
+        {
+            var item = new OutItem { Kind = "file", Name = (displayName ?? info.Name).Replace('\\', '/'), FilePath = info.FullName, Size = info.Length, Target = targetId == "all" ? null : targetId, Exclude = excludeId };
+            item.Id = last = Math.Max(last + 1, DateTime.UtcNow.Ticks);
+            items.Add(item);
+            Version++;
+        }
+    }
+
     public int AddFolder(string dirPath)
     {
         var dir = new DirectoryInfo(dirPath);
@@ -102,8 +129,10 @@ public class Outbox
     }
 
     public List<OutItem> Snapshot() { lock (gate) return Live().AsEnumerable().Reverse().ToList(); }
-    public List<OutItem> After(long id, string device = null) { lock (gate) return Live().Where(i => i.Id > id && (i.Target == null || device == null || i.Target == device)).ToList(); }
-    public OutItem File(long id, string device = null) { lock (gate) return Live().FirstOrDefault(i => i.Id == id && i.Kind == "file" && (i.Target == null || device == null || i.Target == device)); }
+    public List<OutItem> After(long id, string device = null) { lock (gate) return Live().Where(i => i.Id > id && (device == null || i.Exclude != device) && (i.Target == null || device == null || i.Target == device)).ToList(); }
+    public OutItem File(long id, string device = null) { lock (gate) return Live().FirstOrDefault(i => i.Id == id && i.Kind == "file" && (device == null || i.Exclude != device) && (i.Target == null || device == null || i.Target == device)); }
+    /// The person said yes to the internet for everything waiting right now.
+    public void AllowNet() { lock (gate) { foreach (var i in Live()) i.NetOk = true; Version++; } }
     public void Delivered(OutItem item, string device = null) { lock (gate) { item.Delivered = true; if (device != null) item.DeliveredTo.Add(device); Version++; } }
     public void Remove(long id) { lock (gate) { items.RemoveAll(i => i.Id == id); Version++; } }
     public void Clear() { lock (gate) { items.Clear(); Version++; } }

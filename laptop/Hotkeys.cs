@@ -39,6 +39,10 @@ public static class HotkeyModel
     {
         new HotkeyDef { Id = "show", NativeId = 1, Name = "Open QR Drop", Mods = Ctrl | Alt, Vk = 'Q',
             Help = "Send the clipboard or a file to your phone, and show the pairing QR." },
+        new HotkeyDef { Id = "send", NativeId = 2, Name = "Send copied", Mods = Ctrl | Alt, Vk = 'S',
+            Help = "Send whatever text or file is currently copied to your phone right away." },
+        new HotkeyDef { Id = "snip", NativeId = 3, Name = "Snip & send", Mods = Ctrl | Alt, Vk = 'P',
+            Help = "Capture any region of your screen and send it straight to your phone." },
     };
 
     public static HotkeyFile Load(string dataDir)

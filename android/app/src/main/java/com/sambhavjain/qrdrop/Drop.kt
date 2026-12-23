@@ -391,9 +391,105 @@ object Net {
         }
     }
 
+    fun peers(l: Laptop, host: String): List<Pair<String, String>> {
+        val c = open(l, host, "/peers" + (if (devId.isEmpty()) "" else "?" + who().drop(1)), readMs = 3000)
+        return try {
+            if (c.responseCode != 200) return emptyList()
+            val arr = JSONArray(c.inputStream.bufferedReader().readText())
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id"); val name = o.optString("name", "Phone")
+                    if (id.isNotEmpty()) add(id to name)
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    private fun uploadOffset(l: Laptop, host: String, resumeId: String): Long {
+        val c = open(l, host, "/upload/status?id=$resumeId" + who(), readMs = 3000)
+        return try {
+            if (c.responseCode != 200) return 0L
+            JSONObject(c.inputStream.bufferedReader().readText()).optLong("offset", 0L).coerceAtLeast(0L)
+        } catch (_: Exception) { 0L } finally { c.disconnect() }
+    }
+
+    private fun resumeIdFor(out: Out): String {
+        val raw = "${out.label}|${out.size}|${out.uri}"
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }.take(24)
+    }
+
+    private fun sendChunked(context: Context, l: Laptop, host: String, out: Out, targetParam: String, progress: (Long) -> Unit) {
+        val rid = resumeIdFor(out)
+        val chunkSize = 4L * 1024L * 1024L
+        var offset = uploadOffset(l, host, rid).coerceIn(0L, out.size)
+        val buf = ByteArray(1 shl 17)
+        while (offset < out.size) {
+            val len = minOf(chunkSize, out.size - offset)
+            val path = "/upload?ttl=${out.ttl}&name=${Uri.encode(out.label)}" +
+                (out.rel?.let { "&rel=${Uri.encode(it)}" } ?: "") +
+                (out.loc?.let { "&loc=$it" } ?: "") +
+                "&id=$rid&offset=$offset&total=${out.size}" + targetParam + who()
+            var ok = false
+            var lastErr: Exception? = null
+            for (attempt in 1..2) {
+                val c = open(l, host, path, readMs = 60_000)
+                try {
+                    c.requestMethod = "POST"
+                    c.doOutput = true
+                    c.setFixedLengthStreamingMode(len)
+                    c.outputStream.use { sink ->
+                        context.contentResolver.openInputStream(out.uri!!)!!.use { src ->
+                            var skipLeft = offset
+                            while (skipLeft > 0) {
+                                val s = src.skip(skipLeft)
+                                if (s <= 0) {
+                                    if (src.read() < 0) break
+                                    skipLeft--
+                                } else skipLeft -= s
+                            }
+                            var rem = len
+                            var doneHere = 0L
+                            while (rem > 0) {
+                                val n = src.read(buf, 0, minOf(buf.size.toLong(), rem).toInt())
+                                if (n < 0) break
+                                sink.write(buf, 0, n)
+                                rem -= n; doneHere += n
+                                progress(offset + doneHere)
+                            }
+                        }
+                    }
+                    when (val code = c.responseCode) {
+                        200 -> { ok = true; offset += len; break }
+                        401 -> throw SessionOver()
+                        409 -> { offset = uploadOffset(l, host, rid).coerceIn(0L, out.size); ok = true; break }
+                        507 -> throw java.io.IOException("not enough space on laptop")
+                        else -> lastErr = java.io.IOException("laptop refused ($code)")
+                    }
+                } catch (e: SessionOver) { throw e }
+                catch (e: Exception) { lastErr = e; offset = uploadOffset(l, host, rid).coerceIn(0L, out.size) }
+                finally { c.disconnect() }
+            }
+            if (!ok) throw (lastErr ?: java.io.IOException("upload interrupted"))
+        }
+    }
+
     fun send(context: Context, l: Laptop, host: String, out: Out, progress: (Long) -> Unit) {
-        val path = if (out.text != null) "/text?ttl=${out.ttl}" else "/upload?ttl=${out.ttl}&name=${Uri.encode(out.label)}" +
-            (out.rel?.let { "&rel=${Uri.encode(it)}" } ?: "") + (out.loc?.let { "&loc=$it" } ?: "")
+        val toId = Drop.sendTarget
+        val targetParam = if (toId.isNotEmpty()) "&to=${Uri.encode(toId)}" else ""
+        // Invisible chunked resume for large files (>8 MB) over LAN/USB
+        if (out.text == null && out.uri != null && out.size > 8L * 1024L * 1024L && host != BtProxy.HOST) {
+            sendChunked(context, l, host, out, targetParam, progress)
+            return
+        }
+        val path = if (out.text != null) "/text?ttl=${out.ttl}$targetParam${who()}"
+        else "/upload?ttl=${out.ttl}&name=${Uri.encode(out.label)}" +
+            (out.rel?.let { "&rel=${Uri.encode(it)}" } ?: "") + (out.loc?.let { "&loc=$it" } ?: "") + targetParam + who()
         val c = open(l, host, path)
         try {
             c.requestMethod = "POST"
@@ -440,6 +536,13 @@ object Drop {
     var linkHost by mutableStateOf("")
     var linkMs by mutableStateOf(-1L)
     var linkNote by mutableStateOf("")
+    var otherPhones by mutableStateOf<List<Pair<String, String>>>(emptyList())
+    var sendTarget by mutableStateOf("") // "" = Laptop only, "all" = All phones + Laptop, else phone id
+    fun updatePeers(list: List<Pair<String, String>>) {
+        otherPhones = list
+        if (sendTarget.isNotEmpty() && sendTarget != "all" && list.none { it.first == sendTarget }) sendTarget = ""
+        if (list.isEmpty() && sendTarget.isNotEmpty()) sendTarget = ""
+    }
     fun setLink(state: Link, host: String = "", ms: Long = -1L, note: String = "") {
         link = state; linkHost = host; linkMs = ms; linkNote = note
     }
@@ -734,21 +837,14 @@ class SendService : Service() {
                     Drop.queue.add(out)
                     continue
                 }
-                if (Drop.cloudRelayState.value && l.relay.isNotEmpty()) {
-                    val relayTry = runCatching {
-                        main.post { Drop.sending = "🔐 ${out.label}"; Drop.fraction = -1f }
-                        Relay.send(this, l, out)
-                    }
-                    if (relayTry.isSuccess) {
-                        sent++
-                        viaRelay = true
-                        continue
-                    }
-                    error = relayTry.exceptionOrNull()?.message ?: "Relay send failed"
+                if (l.relay.isNotEmpty()) {
+                    // no local road: ask before using internet data (the dialog is in MainActivity)
+                    error = "Laptop is not on this network. Open QR Drop to send over the internet."
+                    main.post { NetLink.ask.value = true }
                 } else {
-                    error = "Not sent: ${out.label}. Use the same Wi-Fi / hotspot / USB cable, turn on Encrypted Relay (internet, up to 12 MB), or tap “Other ways” for Bluetooth / Nearby. (${e.message ?: e.javaClass.simpleName})"
-                    main.post { Drop.setLink(Link.OFFLINE, note = "send failed") }
+                    error = "Not sent: ${out.label}. Use the same Wi-Fi / hotspot / USB cable, or tap “Other ways” for Bluetooth / Nearby. (${e.message ?: e.javaClass.simpleName})"
                 }
+                main.post { Drop.setLink(Link.OFFLINE, note = "send failed") }
                 main.post { Drop.pending.add(out) }
                 break
             }

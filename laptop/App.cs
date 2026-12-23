@@ -30,8 +30,27 @@ public static class Program
         if (args.Length == 1 && args[0] == "--firewall") { Environment.ExitCode = Setup.Firewall(); return; }
         if (Setup.IsSetup) { Setup.Install(args); return; }
 
-        var sendPaths = args.Where(a => !a.StartsWith("--") && (File.Exists(a) || Directory.Exists(a))).ToArray();
-        bool fromSendArg = args.Contains("--send") || sendPaths.Length > 0;
+        // Support native Windows Share sheet (MSIX ShareTarget)
+        string[] sharedFiles = Array.Empty<string>();
+        string sharedText = null;
+        if (Packaged.Is)
+        {
+            try
+            {
+                var shared = Packaged.TryReadShareTargetAsync().GetAwaiter().GetResult();
+                if (shared.HasValue)
+                {
+                    sharedFiles = shared.Value.Files ?? Array.Empty<string>();
+                    sharedText = shared.Value.Text;
+                }
+            }
+            catch { }
+        }
+
+        var sendPaths = args.Where(a => !a.StartsWith("--") && (File.Exists(a) || Directory.Exists(a)))
+            .Concat(sharedFiles.Where(p => File.Exists(p) || Directory.Exists(p)))
+            .ToArray();
+        bool fromSendArg = args.Contains("--send") || sendPaths.Length > 0 || !string.IsNullOrEmpty(sharedText);
 
         using var show = new EventWaitHandle(false, EventResetMode.AutoReset, "QRDrop-show");
         using var one = new Mutex(true, "QRDrop-one", out bool first);
@@ -43,7 +62,10 @@ public static class Program
         }
 
         // the exe lives in <root>\app
-        var root = Directory.GetParent(AppContext.BaseDirectory.TrimEnd('\\')).FullName;
+        // (the Store package's own folder is read-only, so it keeps its data in the same Music\QRDrop folder as the normal install)
+        var root = Packaged.Is
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyMusic), "QRDrop")
+            : Directory.GetParent(AppContext.BaseDirectory.TrimEnd('\\')).FullName;
         var core = new Core(root);
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         try { core.Start(); }
@@ -54,6 +76,7 @@ public static class Program
         new Thread(() => PipeServer(app, window)) { IsBackground = true }.Start();
 
         if (sendPaths.Length > 0) app.Dispatcher.BeginInvoke(() => window.EnqueuePaths(sendPaths));
+        else if (!string.IsNullOrEmpty(sharedText)) app.Dispatcher.BeginInvoke(() => window.SendSharedText(sharedText));
         else if (!args.Contains("--hidden") && !fromSendArg) window.ShowQr();
 
         app.Startup += (_, _) => Updater.Watch();
@@ -96,8 +119,25 @@ public static class Program
 public class MainWindow : Window
 {
     static SolidColorBrush B(uint rgb) => new(Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
-    static readonly Brush Back = B(0xFFEEDE), Card = B(0xFFF8F1), Ink = B(0x4A2A22), Mute = B(0x8A6A5E),
+    static Brush Back = B(0xFFEEDE), Card = B(0xFFF8F1), Ink = B(0x4A2A22), Mute = B(0x8A6A5E),
         Coral = B(0xF2674A), Teal = B(0x22B59A), Mint = B(0xCDF3E9), Peach = B(0xFFDACE), Sun = B(0xFFE3A3);
+    static void ApplyTheme(bool dark)
+    {
+        if (dark)
+        {
+            Back = B(0x1E1614); Card = B(0x2B201D); Ink = B(0xF7EBE3); Mute = B(0xBFA397);
+            Coral = B(0xF2674A); Teal = B(0x22B59A); Mint = B(0x1E3B35); Peach = B(0x442A24); Sun = B(0x4A3B1E);
+        }
+        else
+        {
+            Back = B(0xFFEEDE); Card = B(0xFFF8F1); Ink = B(0x4A2A22); Mute = B(0x8A6A5E);
+            Coral = B(0xF2674A); Teal = B(0x22B59A); Mint = B(0xCDF3E9); Peach = B(0xFFDACE); Sun = B(0xFFE3A3);
+        }
+    }
+    bool darkModeEnabled;
+    string darkModePath;
+    bool autoSortEnabled;
+    string autoSortPath;
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
     readonly Core core;
@@ -109,7 +149,7 @@ public class MainWindow : Window
     TextBlock phoneState;
     Border phoneBadge;
     System.Windows.Controls.ComboBox sendTo;
-    string phoneListKey = "";
+    string phoneListKey = null;
 
     // keeps the "Send to" chooser in step with the phones that really answered in the last minute
     void RefreshPhoneList()
@@ -131,6 +171,15 @@ public class MainWindow : Window
     readonly Forms.NotifyIcon tray;
     int shownVersion = -1;
     string qrData;
+    string activeFilter = "all";
+    string searchQuery = "";
+    TextBox searchBox;
+    readonly Dictionary<string, Button> filterBtns = new();
+    Border publicWifiTip;
+    bool wifiTipDismissed;
+    DateTime lastWifiCheckUtc = DateTime.MinValue;
+    string lastArrivedPath;
+    readonly List<string> clipHistory = new();
 
     PeerClient peer;
     bool sendToPeer;
@@ -151,6 +200,7 @@ public class MainWindow : Window
     bool cloudRelayEnabled;
     readonly string cloudRelayPath;
     readonly RelayBridge relay;
+    readonly NetLink net;
     readonly WebHost web;
     BtBridge bt;
     void BrowserAccess()
@@ -169,12 +219,20 @@ public class MainWindow : Window
     public MainWindow(Core core, bool mayAutoStart)
     {
         this.core = core;
+        darkModePath = Path.Combine(core.Data, "theme");
+        darkModeEnabled = File.Exists(darkModePath) && File.ReadAllText(darkModePath).Trim().Equals("dark", StringComparison.OrdinalIgnoreCase);
+        ApplyTheme(darkModeEnabled);
+        autoSortPath = Path.Combine(core.Data, "auto-sort");
+        autoSortEnabled = File.Exists(autoSortPath) && File.ReadAllText(autoSortPath).Trim() == "1";
+        core.AutoSortReceived = autoSortEnabled;
+
         Title = "QR Drop";
         Width = 960; Height = 690; MinWidth = 860; MinHeight = 620;
         Background = Back;
         FontFamily = new FontFamily("Segoe UI");
         Foreground = Ink;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        RestoreWindowBounds();
         var iconUri = new Uri("pack://application:,,,/app.ico");
         Icon = BitmapFrame.Create(iconUri);
 
@@ -186,6 +244,10 @@ public class MainWindow : Window
         relay.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
         relay.StatusChanged += msg => Dispatcher.BeginInvoke(() => SetStatus(msg));
         web = new WebHost(core, relay, () => cloudRelayEnabled, SetCloudRelay);
+        net = new NetLink(core);
+        web.Net = net;
+        net.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
+        net.Status += (msg, f) => Dispatcher.BeginInvoke(() => SetStatus(f >= 0 && f < 1 ? $"🌐 {msg} · {f * 100:0}%" : "🌐 " + msg));
         web.BrowserPaired += ua => Dispatcher.BeginInvoke(() => { try { tray.ShowBalloonTip(4000, "QR Drop", "A browser just connected with the code.", Forms.ToolTipIcon.Info); } catch { } });
         web.Arrived += item => Dispatcher.BeginInvoke(() => Arrived(item));
         try { web.Start(); } catch { }
@@ -322,22 +384,42 @@ public class MainWindow : Window
         clipSync.Click += (_, _) => SetAutoClip(clipSync.IsChecked == true);
         prefSec.Children.Add(clipSync);
 
+        var sortCheck = new CheckBox { Content = "Auto-sort files (Photos / Videos / Docs)", IsChecked = autoSortEnabled, Foreground = Ink, Margin = new Thickness(0, 2, 0, 4) };
+        sortCheck.Click += (_, _) =>
+        {
+            autoSortEnabled = sortCheck.IsChecked == true;
+            core.AutoSortReceived = autoSortEnabled;
+            try { File.WriteAllText(autoSortPath, autoSortEnabled ? "1" : "0"); } catch { }
+            SetStatus(autoSortEnabled ? "✔ Auto-sort enabled (Photos / Videos / Docs)" : "Auto-sort turned off");
+        };
+        prefSec.Children.Add(sortCheck);
+
+        var darkCheck = new CheckBox { Content = "Warm Dark Mode (restart to apply)", IsChecked = darkModeEnabled, Foreground = Ink, Margin = new Thickness(0, 2, 0, 4) };
+        darkCheck.Click += (_, _) =>
+        {
+            darkModeEnabled = darkCheck.IsChecked == true;
+            try { File.WriteAllText(darkModePath, darkModeEnabled ? "dark" : "light"); } catch { }
+            SetStatus("✔ Theme saved — quit & reopen QR Drop to apply everywhere");
+        };
+        prefSec.Children.Add(darkCheck);
+
         var ctxMenu = new CheckBox { Content = "Right-click “Send to phone”", Foreground = Ink, Margin = new Thickness(0, 2, 0, 4) };
         var ctxSetupFlag = Path.Combine(core.Data, "ctx-menu-done");
-        if (mayAutoStart && !File.Exists(ctxSetupFlag))
+        if (mayAutoStart && !Packaged.Is && !File.Exists(ctxSetupFlag))
         {
             Setup.RegisterContextMenu(Environment.ProcessPath, true);
             File.WriteAllText(ctxSetupFlag, "");
         }
         ctxMenu.IsChecked = Setup.IsContextMenuEnabled();
         ctxMenu.Click += (_, _) => Setup.RegisterContextMenu(Environment.ProcessPath, ctxMenu.IsChecked == true);
-        prefSec.Children.Add(ctxMenu);
+        if (!Packaged.Is) prefSec.Children.Add(ctxMenu);   // Explorer menu entries are not possible from a Store package
 
         var auto = new CheckBox { Content = "Start with Windows", Foreground = Ink, Margin = new Thickness(0, 2, 0, 2) };
-        using (var key = Registry.CurrentUser.OpenSubKey(RunKey)) auto.IsChecked = key?.GetValue("QRDrop") != null;
+        if (Packaged.Is) _ = Packaged.StartupOnAsync().ContinueWith(t => Dispatcher.BeginInvoke(() => auto.IsChecked = t.Result));
+        else using (var key = Registry.CurrentUser.OpenSubKey(RunKey)) auto.IsChecked = key?.GetValue("QRDrop") != null;
         var firstRun = Path.Combine(core.Data, "first-run-done");
         auto.Click += (_, _) => SetAutoStart(auto.IsChecked == true);
-        if (mayAutoStart && !File.Exists(firstRun)) { SetAutoStart(true); auto.IsChecked = true; File.WriteAllText(firstRun, ""); }
+        if (mayAutoStart && !Packaged.Is && !File.Exists(firstRun)) { SetAutoStart(true); auto.IsChecked = true; File.WriteAllText(firstRun, ""); }
         prefSec.Children.Add(auto);
         settingsTab.Children.Add(SoftSection(prefSec, Back, 16, 12));
         hk = HotkeyModel.Load(core.Data);
@@ -373,7 +455,7 @@ public class MainWindow : Window
         };
         DockPanel.SetDock(phoneBadge, Dock.Right);
         sendHead.Children.Add(phoneBadge);
-        sendTo = new System.Windows.Controls.ComboBox { MinWidth = 120, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center, ToolTip = "Who gets the next things you send" };
+        sendTo = new System.Windows.Controls.ComboBox { MinWidth = 120, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed, ToolTip = "Who gets the next things you send" };
         sendTo.SelectionChanged += (_, _) => core.Outbox.Target = sendTo.SelectedItem is ComboBoxItem it && it.Tag is string id ? id : null;
         DockPanel.SetDock(sendTo, Dock.Right);
         sendHead.Children.Add(sendTo);
@@ -384,7 +466,9 @@ public class MainWindow : Window
         sendRow.Children.Add(Pill("📋 Send copied", Teal, Brushes.White, SendCopied));
         sendRow.Children.Add(Pill("📄 Files", Peach, Ink, () => ChooseFiles(false)));
         sendRow.Children.Add(Pill("📁 Folder", Sun, Ink, ChooseFolder));
+        sendRow.Children.Add(Pill("✂ Snip", Peach, Ink, SnipAndSend));
         sendRow.Children.Add(Pill("🤖 Agent (<20 MB)", Coral, Brushes.White, () => ChooseFiles(true)));
+        sendRow.Children.Add(Pill("🕘 History", Card, Ink, ShowClipboardHistory));
         send.Children.Add(sendRow);
 
         var peerPanel = new DockPanel();
@@ -399,7 +483,9 @@ public class MainWindow : Window
         peerBar = new Border { Background = Mint, CornerRadius = new CornerRadius(12), Padding = new Thickness(10, 6, 6, 6), Margin = new Thickness(0, 8, 0, 0), Visibility = Visibility.Collapsed, Child = peerPanel };
         send.Children.Add(peerBar);
 
-        send.Children.Add(Text("Drop files or folders anywhere here · or right-click → Send to phone", 11, Mute));
+        send.Children.Add(Text(Packaged.Is
+            ? "Drop files or folders anywhere here · or use Windows Share → QR Drop"
+            : "Drop files or folders anywhere here · or right-click → Send to phone", 11, Mute));
         outWrap = new Border
         {
             Margin = new Thickness(0, 6, 0, 0), Visibility = Visibility.Collapsed,
@@ -410,8 +496,11 @@ public class MainWindow : Window
         DockPanel.SetDock(sendCard, Dock.Top);
         right.Children.Add(sendCard);
         AllowDrop = true;
+        DragEnter += (_, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) { sendCard.BorderBrush = Teal; sendCard.BorderThickness = new Thickness(2.5); } };
+        DragLeave += (_, _) => { sendCard.BorderBrush = null; sendCard.BorderThickness = new Thickness(0); };
         Drop += (_, e) =>
         {
+            sendCard.BorderBrush = null; sendCard.BorderThickness = new Thickness(0);
             if (e.Data.GetData(DataFormats.FileDrop) is not string[] paths) return;
             EnqueuePaths(paths, showWindowIfOffline: false);
         };
@@ -419,16 +508,77 @@ public class MainWindow : Window
         var head = new DockPanel { Margin = new Thickness(8, 8, 8, 4) };
         var open = Pill("📂 Open folder", Coral, Brushes.White, () => Process.Start("explorer.exe", $"\"{core.Received}\""));
         DockPanel.SetDock(open, Dock.Right);
+        var clearOld = Pill("🧹 Clear old", Card, Mute, () =>
+        {
+            int n = core.Ledger.ClearOld();
+            status.Text = n > 0 ? $"✔ Cleared {n} deleted/gone item(s)" : "No deleted/gone items to clear";
+        });
+        clearOld.Margin = new Thickness(0, 2, 6, 2);
+        DockPanel.SetDock(clearOld, Dock.Right);
         head.Children.Add(open);
+        head.Children.Add(clearOld);
+        var photosBtn = Pill("📷 Photos", Mint, Ink, () =>
+        {
+            var pd = Path.Combine(core.Received, "Photos");
+            Process.Start("explorer.exe", $"\"{(Directory.Exists(pd) ? pd : core.Received)}\"");
+        });
+        photosBtn.Margin = new Thickness(0, 2, 6, 2);
+        DockPanel.SetDock(photosBtn, Dock.Right);
+        head.Children.Add(photosBtn);
         head.Children.Add(Text("Received", 22, Ink, FontWeights.Black));
         DockPanel.SetDock(head, Dock.Top);
         right.Children.Add(head);
 
+        // Search + Filter pills for Received feed (v3.1)
+        var filterRow = new DockPanel { Margin = new Thickness(6, 0, 6, 4) };
+        searchBox = new TextBox
+        {
+            Width = 175, FontSize = 12, Padding = new Thickness(10, 5, 10, 5),
+            Background = Card, Foreground = Ink, BorderBrush = Peach, BorderThickness = new Thickness(1.2),
+            VerticalAlignment = VerticalAlignment.Center, ToolTip = "Search received files, links or text"
+        };
+        searchBox.TextChanged += (_, _) => { searchQuery = searchBox.Text.Trim(); shownVersion = -1; DrawList(); };
+        DockPanel.SetDock(searchBox, Dock.Right);
+        filterRow.Children.Add(searchBox);
+        var fp = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+        foreach (var (key, label) in new[] { ("all", "All"), ("file", "Files"), ("photo", "Photos"), ("link", "Links"), ("text", "Text") })
+        {
+            var k = key;
+            var btn = Pill(label, key == "all" ? Teal : Card, key == "all" ? Brushes.White : Ink, () => SetFilter(k));
+            btn.FontSize = 11;
+            btn.Margin = new Thickness(0, 1, 5, 1);
+            filterBtns[key] = btn;
+            fp.Children.Add(btn);
+        }
+        filterRow.Children.Add(fp);
+        DockPanel.SetDock(filterRow, Dock.Top);
+        right.Children.Add(filterRow);
+
+        var tipDock = new DockPanel();
+        var tipClose = Pill("✕", Sun, Ink, () => { wifiTipDismissed = true; publicWifiTip.Visibility = Visibility.Collapsed; });
+        tipClose.FontSize = 10; tipClose.Margin = new Thickness(6, 0, 0, 0);
+        DockPanel.SetDock(tipClose, Dock.Right);
+        tipDock.Children.Add(tipClose);
+        tipDock.Children.Add(Text("Tip: Wi-Fi is set to Public — switch to Private for fastest direct transfers.", 11, Ink, FontWeights.SemiBold));
+        publicWifiTip = new Border
+        {
+            Background = Sun, CornerRadius = new CornerRadius(12), Padding = new Thickness(12, 5, 8, 5),
+            Margin = new Thickness(6, 0, 6, 4), Visibility = Visibility.Collapsed, Child = tipDock
+        };
+        DockPanel.SetDock(publicWifiTip, Dock.Top);
+        right.Children.Add(publicWifiTip);
+
         progress = Text("", 12, Coral, FontWeights.Bold);
+        var cancelBtn = Pill("✕ Cancel", Coral, Brushes.White, () => { core.CancelAllTransfers(); status.Text = "Transfer cancelled"; });
+        cancelBtn.FontSize = 11; cancelBtn.Margin = new Thickness(8, 0, 0, 0);
+        var progDock = new DockPanel();
+        DockPanel.SetDock(cancelBtn, Dock.Right);
+        progDock.Children.Add(cancelBtn);
+        progDock.Children.Add(progress);
         progressBar = new Border
         {
-            Background = Sun, CornerRadius = new CornerRadius(12), Padding = new Thickness(12, 6, 12, 6),
-            Margin = new Thickness(6, 0, 6, 4), Visibility = Visibility.Collapsed, Child = progress
+            Background = Sun, CornerRadius = new CornerRadius(12), Padding = new Thickness(12, 6, 8, 6),
+            Margin = new Thickness(6, 0, 6, 4), Visibility = Visibility.Collapsed, Child = progDock
         };
         DockPanel.SetDock(progressBar, Dock.Top);
         right.Children.Add(progressBar);
@@ -444,15 +594,22 @@ public class MainWindow : Window
         };
         tray.ContextMenuStrip.Items.Add("Show QR", null, (_, _) => ShowQr());
         tray.ContextMenuStrip.Items.Add("Received folder", null, (_, _) => Process.Start("explorer.exe", $"\"{core.Received}\""));
+        tray.ContextMenuStrip.Items.Add("Clipboard history", null, (_, _) => ShowClipboardHistory());
         tray.ContextMenuStrip.Items.Add("Open Web Portal", null, (_, _) => Process.Start(new ProcessStartInfo($"http://127.0.0.1:{WebHost.WebPort}/") { UseShellExecute = true }));
+        tray.BalloonTipClicked += (_, _) =>
+        {
+            if (!string.IsNullOrEmpty(lastArrivedPath) && File.Exists(lastArrivedPath))
+                try { Process.Start("explorer.exe", $"/select,\"{lastArrivedPath}\""); } catch { }
+            else ShowQr();
+        };
         tray.ContextMenuStrip.Items.Add("Browser access (other devices)…", null, (_, _) => BrowserAccess());
         tray.ContextMenuStrip.Items.Add("Bluetooth status", null, (_, _) => MessageBox.Show(bt == null ? "Bluetooth is not available on this computer." : (bt.State == "ready" ? "Bluetooth is ready. Pair your phone once in Windows Bluetooth settings, then the app can also use Bluetooth when there is no Wi-Fi." : "Bluetooth: " + bt.State), "QR Drop"));
         tray.ContextMenuStrip.Items.Add("About / Developer", null, (_, _) => About.Show(this));
         tray.ContextMenuStrip.Items.Add("Check for update", null, (_, _) => Updater.Check(true));
-        tray.ContextMenuStrip.Items.Add("Quit", null, (_, _) => { tray.Visible = false; web.Dispose(); bt?.Dispose(); relay.Dispose(); Application.Current.Shutdown(); });
+        tray.ContextMenuStrip.Items.Add("Quit", null, (_, _) => { tray.Visible = false; web.Dispose(); net.Dispose(); bt?.Dispose(); relay.Dispose(); Application.Current.Shutdown(); });
         tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) ShowQr(); };
 
-        Closing += (_, e) => { e.Cancel = true; Hide(); };
+        Closing += (_, e) => { SaveWindowBounds(); e.Cancel = true; Hide(); };
         KeyDown += (_, e) => { if (e.Key == Key.Escape) { if (settingsTab.Visibility == Visibility.Visible) SelectLeftTab(0); else Hide(); } };
         IsVisibleChanged += (_, _) =>
         {
@@ -485,6 +642,7 @@ public class MainWindow : Window
         timer.Tick += (_, _) => Tick();
         timer.Start();
         relay.SetEnabled(cloudRelayEnabled, () => IsVisible);
+        net.SetEnabled(cloudRelayEnabled);
         CheckUsbQuiet();
     }
 
@@ -553,9 +711,10 @@ public class MainWindow : Window
         sec.Children.Add(Text("Shortcuts", 14, Ink, FontWeights.Black));
         foreach (var d in HotkeyModel.All)
         {
-            var row = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
-            var keys = Text("", 12, Mute, FontWeights.SemiBold);
-            var on = new CheckBox { Content = d.Name, Foreground = Ink, VerticalAlignment = VerticalAlignment.Center, MinWidth = 120 };
+            var cardRow = new StackPanel { Margin = new Thickness(0, 6, 0, 2) };
+            var topLine = new DockPanel();
+            var keys = Text("", 11, Mute, FontWeights.Bold);
+            var on = new CheckBox { Content = d.Name, Foreground = Ink, VerticalAlignment = VerticalAlignment.Center };
             void Show_() { var st = hk.List[d.Id]; on.IsChecked = st.On && hk.Decided; keys.Text = HotkeyModel.Format(st.Mods, st.Vk); }
             Show_();
             on.Click += (_, _) =>
@@ -587,10 +746,18 @@ public class MainWindow : Window
                 var st = hk.List[d.Id]; st.Mods = d.Mods; st.Vk = d.Vk; st.On = true; hk.Decided = true; hk.Seen = HotkeyModel.All.Count;
                 SaveHotkeys(); Show_();
             });
-            DockPanel.SetDock(reset, Dock.Right); DockPanel.SetDock(change, Dock.Right); DockPanel.SetDock(keys, Dock.Right);
-            keys.Margin = new Thickness(0, 0, 8, 0); keys.VerticalAlignment = VerticalAlignment.Center;
-            row.Children.Add(reset); row.Children.Add(change); row.Children.Add(keys); row.Children.Add(on);
-            sec.Children.Add(row);
+            DockPanel.SetDock(keys, Dock.Right);
+            keys.VerticalAlignment = VerticalAlignment.Center;
+            keys.Margin = new Thickness(8, 0, 0, 0);
+            topLine.Children.Add(keys);
+            topLine.Children.Add(on);
+            var btns = new WrapPanel { Margin = new Thickness(20, 3, 0, 0) };
+            change.FontSize = 11; reset.FontSize = 11;
+            btns.Children.Add(change);
+            btns.Children.Add(reset);
+            cardRow.Children.Add(topLine);
+            cardRow.Children.Add(btns);
+            sec.Children.Add(cardRow);
         }
         return sec;
     }
@@ -632,10 +799,175 @@ public class MainWindow : Window
 
     IntPtr Hook(IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled)
     {
-        if (msg == 0x0312) { if (w.ToInt32() == 1) ShowQr(); handled = true; }
+        if (msg == 0x0312)
+        {
+            int id = w.ToInt32();
+            if (id == 1) ShowQr();
+            else if (id == 2) SendCopied();
+            else if (id == 3) SnipAndSend();
+            handled = true;
+        }
         else if (msg == 0x031D) OnClipboardChanged();
         else if (msg == 0x0219) CheckUsbQuiet();
         return IntPtr.Zero;
+    }
+
+    void SnipAndSend()
+    {
+        bool wasVis = IsVisible;
+        if (wasVis) Hide();
+        Thread.Sleep(160);
+        try
+        {
+            var bounds = Forms.SystemInformation.VirtualScreen;
+            using var screenBmp = new System.Drawing.Bitmap(bounds.Width, bounds.Height);
+            using (var g = System.Drawing.Graphics.FromImage(screenBmp))
+                g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size);
+
+            var overlay = new Window
+            {
+                WindowStyle = WindowStyle.None, AllowsTransparency = true, Background = new SolidColorBrush(Color.FromArgb(95, 20, 14, 12)),
+                Topmost = true, ShowInTaskbar = false, Cursor = Cursors.Cross,
+                Left = bounds.Left, Top = bounds.Top, Width = bounds.Width, Height = bounds.Height
+            };
+            var canvas = new Canvas();
+            var rectShape = new System.Windows.Shapes.Rectangle
+            {
+                Stroke = Coral, StrokeThickness = 2.5, Fill = new SolidColorBrush(Color.FromArgb(40, 242, 103, 74)), Visibility = Visibility.Collapsed
+            };
+            var hint = new Border
+            {
+                Background = Card, CornerRadius = new CornerRadius(14), Padding = new Thickness(16, 8, 16, 8),
+                Child = Text("Drag to snip & send to phone · Esc to cancel", 14, Ink, FontWeights.Bold)
+            };
+            Canvas.SetLeft(hint, Math.Max(20, (bounds.Width - 340) / 2)); Canvas.SetTop(hint, 28);
+            canvas.Children.Add(rectShape); canvas.Children.Add(hint);
+            overlay.Content = canvas;
+
+            Point start = default; bool dragging = false; Rect picked = Rect.Empty;
+            overlay.KeyDown += (_, e) => { if (e.Key == Key.Escape) overlay.Close(); };
+            overlay.MouseLeftButtonDown += (_, e) =>
+            {
+                start = e.GetPosition(canvas); dragging = true;
+                Canvas.SetLeft(rectShape, start.X); Canvas.SetTop(rectShape, start.Y);
+                rectShape.Width = rectShape.Height = 0; rectShape.Visibility = Visibility.Visible;
+            };
+            overlay.MouseMove += (_, e) =>
+            {
+                if (!dragging) return;
+                var cur = e.GetPosition(canvas);
+                double x = Math.Min(start.X, cur.X), y = Math.Min(start.Y, cur.Y);
+                double w = Math.Abs(cur.X - start.X), h = Math.Abs(cur.Y - start.Y);
+                Canvas.SetLeft(rectShape, x); Canvas.SetTop(rectShape, y);
+                rectShape.Width = w; rectShape.Height = h;
+            };
+            overlay.MouseLeftButtonUp += (_, e) =>
+            {
+                if (!dragging) return;
+                dragging = false;
+                var cur = e.GetPosition(canvas);
+                picked = new Rect(Math.Min(start.X, cur.X), Math.Min(start.Y, cur.Y), Math.Abs(cur.X - start.X), Math.Abs(cur.Y - start.Y));
+                overlay.Close();
+            };
+            overlay.ShowDialog();
+
+            if (picked.Width >= 12 && picked.Height >= 12)
+            {
+                var srcRect = new System.Drawing.Rectangle(
+                    Math.Clamp((int)picked.X, 0, screenBmp.Width - 1),
+                    Math.Clamp((int)picked.Y, 0, screenBmp.Height - 1),
+                    Math.Clamp((int)picked.Width, 1, screenBmp.Width - (int)picked.X),
+                    Math.Clamp((int)picked.Height, 1, screenBmp.Height - (int)picked.Y));
+                var dir = Path.Combine(core.Data, "snips");
+                Directory.CreateDirectory(dir);
+                var path = Path.Combine(dir, $"snip_{DateTime.Now:yyyyMMdd_HHmmss}.png");
+                using var crop = screenBmp.Clone(srcRect, screenBmp.PixelFormat);
+                crop.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+                EnqueuePaths(new[] { path }, showWindowIfOffline: false);
+                status.Text = "✔ Screenshot snipped & queued for phone";
+            }
+            else if (wasVis) Show();
+        }
+        catch (Exception ex)
+        {
+            if (wasVis) Show();
+            status.Text = "Snip failed: " + ex.Message;
+        }
+    }
+
+    public void SendSharedText(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+        RememberClip(text);
+        lastAutoSentHash = text.GetHashCode();
+        core.Outbox.AddText(text);
+        status.Text = "✔ Shared text queued for phone";
+        OfferInternet();
+        tray.ShowBalloonTip(2500, "QR Drop", "Shared text queued for phone", Forms.ToolTipIcon.None);
+    }
+
+    void RememberClip(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+        clipHistory.Remove(text);
+        clipHistory.Insert(0, text);
+        if (clipHistory.Count > 20) clipHistory.RemoveAt(clipHistory.Count - 1);
+    }
+
+    void ShowClipboardHistory()
+    {
+        var items = new List<string>(clipHistory);
+        foreach (var it in core.Ledger.Snapshot().Where(i => i.Kind != "file" && !string.IsNullOrWhiteSpace(i.Text)))
+            if (!items.Contains(it.Text) && items.Count < 20) items.Add(it.Text);
+
+        var win = new Window
+        {
+            Title = "Clipboard history", Width = 470, Height = 440, Owner = IsVisible ? this : null,
+            WindowStartupLocation = IsVisible ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
+            Background = Back, Foreground = Ink, FontFamily = FontFamily
+        };
+        var panel = new StackPanel { Margin = new Thickness(16) };
+        panel.Children.Add(Text("Clipboard history", 20, Coral, FontWeights.Black));
+        panel.Children.Add(Text("Recent text & links — click Copy or Send to phone.", 12, Mute));
+        var box = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };
+        if (items.Count == 0)
+            box.Children.Add(Raised(Text("No clipboard items yet.", 13, Mute, center: true), Card, 18, 24));
+        foreach (var snippet in items)
+        {
+            var s = snippet;
+            var cardBody = new StackPanel();
+            var preview = Text(s.Replace('\r', ' ').Replace('\n', ' '), 12, Ink, FontWeights.SemiBold);
+            preview.TextWrapping = TextWrapping.NoWrap; preview.TextTrimming = TextTrimming.CharacterEllipsis;
+            cardBody.Children.Add(preview);
+            var btns = new WrapPanel { Margin = new Thickness(0, 5, 0, 0) };
+            btns.Children.Add(Pill("Copy", Peach, Ink, () => { Copy(() => Clipboard.SetDataObject(s, true)); status.Text = "✔ Copied from history"; }));
+            btns.Children.Add(Pill("Send to phone", Teal, Brushes.White, () => { SendSharedText(s); win.Close(); }));
+            cardBody.Children.Add(btns);
+            box.Children.Add(Raised(cardBody, Card, 16, 10));
+        }
+        panel.Children.Add(new ScrollViewer { Content = box, MaxHeight = 320, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        win.Content = panel;
+        win.Show();
+    }
+
+    void SetFilter(string filter)
+    {
+        activeFilter = filter;
+        foreach (var (k, b) in filterBtns)
+        {
+            bool act = k == filter;
+            b.Background = act ? Teal : Card;
+            b.Foreground = act ? Brushes.White : Ink;
+        }
+        shownVersion = -1;
+        DrawList();
+    }
+
+    static bool IsImageFile(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return false;
+        var ext = Path.GetExtension(name).ToLowerInvariant();
+        return ext is ".jpg" or ".jpeg" or ".png" or ".webp" or ".gif" or ".bmp";
     }
 
     void OnClipboardChanged()
@@ -820,7 +1152,7 @@ public class MainWindow : Window
         var msg = folders > 0 ? $"{prefix}Queued {items.Count} files from {folders} folder(s)" : $"{prefix}Queued {items.Count} file(s)";
         status.Text = online ? $"✔ {msg} → sending" : $"✔ {msg} — open QR Drop on phone";
         tray.ShowBalloonTip(2500, "QR Drop", status.Text, Forms.ToolTipIcon.None);
-        if (!online) RelayOutIfOffline(items);
+        if (!online) OfferInternet();
         if (showWindowIfOffline && !online && !cloudRelayEnabled) ShowQr();
     }
 
@@ -839,16 +1171,26 @@ public class MainWindow : Window
         if (was != now && IsVisible) { qrData = null; DrawQr(); }
     }
 
-    void RelayOutIfOffline(List<(string FullPath, string Name, string Rel)> items)
+    bool askingNet;
+    /// The phone is not on this network, cable or Bluetooth: say so and send over the internet only after OK.
+    void OfferInternet()
     {
-        if (!cloudRelayEnabled) return;
-        bool online = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(15);
-        if (online) return;
-        _ = System.Threading.Tasks.Task.Run(async () =>
-        {
-            foreach (var it in items)
-                if (File.Exists(it.FullPath)) await relay.SendFileAsync(it.FullPath, it.Rel ?? it.Name);
-        });
+        if (!cloudRelayEnabled || askingNet || !net.Available) return;
+        if (DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(15)) return;
+        askingNet = true;
+        var w = new Window { Title = "QR Drop", Width = 400, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize,
+            WindowStartupLocation = WindowStartupLocation.CenterScreen, Topmost = true, Background = Card };
+        var box = new StackPanel { Margin = new Thickness(22) };
+        box.Children.Add(new TextBlock { Text = "🌐 Send over the internet?", FontSize = 18, FontWeight = FontWeights.Bold, Foreground = Ink });
+        box.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = Ink, Margin = new Thickness(0, 10, 0, 16),
+            Text = "Your phone is not connected by the same Wi-Fi or hotspot, a cable or Bluetooth. QR Drop can send this over the internet instead, encrypted, straight to the phone.\n\nThis uses internet speed and data on both devices. Keep QR Drop open on the phone." });
+        var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        row.Children.Add(Pill("Not now", Peach, Ink, () => w.Close()));
+        row.Children.Add(Pill("OK, send", Teal, Brushes.White, () => { core.Outbox.AllowNet(); SetStatus("🌐 Sending over the internet when the phone answers…"); w.Close(); }));
+        box.Children.Add(row);
+        w.Content = box;
+        w.Closed += (_, _) => askingNet = false;
+        w.Show();
     }
 
     void ChooseFolder()
@@ -860,6 +1202,7 @@ public class MainWindow : Window
 
     static void SetAutoStart(bool on)
     {
+        if (Packaged.Is) { _ = Packaged.SetStartupAsync(on); return; }
         using var key = Registry.CurrentUser.CreateSubKey(RunKey);
         if (on) key.SetValue("QRDrop", $"\"{Environment.ProcessPath}\" --hidden");
         else key.DeleteValue("QRDrop", false);
@@ -919,11 +1262,15 @@ public class MainWindow : Window
             else if (Clipboard.ContainsText())
             {
                 var text = Clipboard.GetText();
+                if (text == lastSentClipText && DateTime.UtcNow - lastSentClipAt < TimeSpan.FromMilliseconds(1200)) return;
+                lastSentClipText = text; lastSentClipAt = DateTime.UtcNow;
+                RememberClip(text);
                 if (peer != null && sendToPeer) { _ = SendToPeerText(text); return; }
                 lastAutoSentHash = text.GetHashCode();
                 core.Outbox.AddText(text);
-                if (cloudRelayEnabled && DateTime.UtcNow - core.PhoneSeen > TimeSpan.FromSeconds(15))
-                    _ = relay.SendTextAsync(text);
+                OfferInternet();
+                bool isLink = text.Trim().StartsWith("http://", StringComparison.OrdinalIgnoreCase) || text.Trim().StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+                SetStatus(isLink ? "✔ Link sent to phone" : "✔ Copied text sent to phone");
             }
             else status.Text = "Nothing copied on this laptop";
         }
@@ -1032,7 +1379,41 @@ public class MainWindow : Window
         catch (Exception e) { status.Text = "Send failed: " + e.Message; }
     }
 
-    void SetStatus(string msg) => status.Text = msg;
+    string windowBoundsPath => Path.Combine(core.Data, "window.json");
+    void RestoreWindowBounds()
+    {
+        try
+        {
+            if (!File.Exists(windowBoundsPath)) return;
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(windowBoundsPath));
+            var r = doc.RootElement;
+            double w = r.GetProperty("w").GetDouble(), h = r.GetProperty("h").GetDouble();
+            double x = r.GetProperty("x").GetDouble(), y = r.GetProperty("y").GetDouble();
+            var vs = Forms.SystemInformation.VirtualScreen;
+            if (w >= 860 && w <= vs.Width + 40) Width = w;
+            if (h >= 620 && h <= vs.Height + 40) Height = h;
+            if (x >= vs.Left - 40 && x + 200 <= vs.Right && y >= vs.Top - 20 && y + 120 <= vs.Bottom)
+            {
+                WindowStartupLocation = WindowStartupLocation.Manual;
+                Left = x; Top = y;
+            }
+        }
+        catch { }
+    }
+    void SaveWindowBounds()
+    {
+        try
+        {
+            if (WindowState != WindowState.Normal) return;
+            File.WriteAllText(windowBoundsPath, System.Text.Json.JsonSerializer.Serialize(new { x = Left, y = Top, w = Width, h = Height }));
+        }
+        catch { }
+    }
+    DateTime statusSetAt = DateTime.MinValue;
+    string lastSentClipText = "";
+    DateTime lastSentClipAt = DateTime.MinValue;
+
+    void SetStatus(string msg) { status.Text = msg; statusSetAt = DateTime.UtcNow; }
 
     void SelectLeftTab(int idx)
     {
@@ -1061,6 +1442,7 @@ public class MainWindow : Window
             relayQuickBtn.Foreground = on ? Brushes.White : Ink;
         }
         relay.SetEnabled(on, () => IsVisible);
+        net.SetEnabled(on);
         SetStatus(on ? "✔ Encrypted relay on (AES-256-GCM)" : "Cloud relay off");
     }
 
@@ -1146,22 +1528,28 @@ public class MainWindow : Window
 
     void Arrived(Item item)
     {
+        lastArrivedPath = null;
         if (item.Kind != "file")
         {
+            RememberClip(item.Text);
             lastPhoneClipHash = item.Text.GetHashCode();
             suppressClipUntil = DateTime.UtcNow.AddMilliseconds(1000);
             status.Text = Copy(() => Clipboard.SetDataObject(item.Text, true))
                 ? (item.Kind == "link" ? "✔ Link copied. Press Ctrl+V" : "✔ Text copied. Press Ctrl+V")
                 : "Could not copy. Use the Copy button below";
         }
-        else if (item.Location != null)
+        else
         {
-            lastPhoneClipHash = item.Location.GetHashCode();
-            suppressClipUntil = DateTime.UtcNow.AddMilliseconds(1000);
-            status.Text = Copy(() => Clipboard.SetDataObject(item.Location, true)) ? "✔ File location copied. Press Ctrl+V" : "✔ File received";
+            lastArrivedPath = core.Ledger.PathOf(item);
+            if (item.Location != null)
+            {
+                lastPhoneClipHash = item.Location.GetHashCode();
+                suppressClipUntil = DateTime.UtcNow.AddMilliseconds(1000);
+                status.Text = Copy(() => Clipboard.SetDataObject(item.Location, true)) ? "✔ File location copied. Press Ctrl+V" : "✔ File received";
+            }
+            else status.Text = "✔ File received";
         }
-        else status.Text = "✔ File received";
-        tray.ShowBalloonTip(3000, "QR Drop", item.Kind == "file" ? item.Name + (item.Location != null ? " received, location copied" : " received") : "Copied from phone. Press Ctrl+V", Forms.ToolTipIcon.None);
+        tray.ShowBalloonTip(3500, "QR Drop", item.Kind == "file" ? item.Name + (item.Location != null ? " received (click to open folder)" : " received (click to open folder)") : "Copied from phone. Press Ctrl+V", Forms.ToolTipIcon.None);
     }
 
     static bool Copy(Action set)
@@ -1180,17 +1568,38 @@ public class MainWindow : Window
         var activeText = string.Join("\n", core.Active.Values.Select(p =>
         {
             var arrow = p.Name.StartsWith("⬆") ? "" : "⬇ ";
-            return $"{arrow}{(p.Name.Length > 45 ? p.Name[..45] + "…" : p.Name)}   {Size(p.Done)}" + (p.Total > 0 ? " / " + Size(p.Total) : "");
+            var elapsed = Math.Max(0.25, (DateTime.UtcNow - p.StartedAt).TotalSeconds);
+            var speed = p.Done / elapsed;
+            var eta = (p.Total > p.Done && speed > 1024) ? $" · ~{Remaining(TimeSpan.FromSeconds((p.Total - p.Done) / speed))} left" : "";
+            var spdTxt = speed > 1024 ? $" · {Size(speed)}/s" : "";
+            return $"{arrow}{(p.Name.Length > 40 ? p.Name[..40] + "…" : p.Name)}   {Size(p.Done)}" + (p.Total > 0 ? " / " + Size(p.Total) : "") + spdTxt + eta;
         }));
         progress.Text = activeText;
         progressBar.Visibility = string.IsNullOrEmpty(activeText) ? Visibility.Collapsed : Visibility.Visible;
 
         RefreshPhoneList();
         bool phoneOnline = DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(20);
-        if (phoneOnline) { phoneState.Text = "● Online"; phoneBadge.Background = Mint; }
+        if (phoneOnline)
+        {
+            var r = (DateTime.UtcNow - core.LastRouteAt < TimeSpan.FromSeconds(30) && !string.IsNullOrEmpty(core.LastRoute))
+                ? core.LastRoute : "Online";
+            phoneState.Text = "● " + r;
+            phoneBadge.Background = Mint;
+        }
         else if (UsbBridge.Connected) { phoneState.Text = "🔌 USB ready"; phoneBadge.Background = Sun; }
         else if (cloudRelayEnabled) { phoneState.Text = "☁ Relay ready"; phoneBadge.Background = Sun; }
         else { phoneState.Text = "Offline"; phoneBadge.Background = Peach; }
+
+        if (!wifiTipDismissed && publicWifiTip != null && DateTime.UtcNow - lastWifiCheckUtc > TimeSpan.FromSeconds(25))
+        {
+            lastWifiCheckUtc = DateTime.UtcNow;
+            publicWifiTip.Visibility = Core.IsPublicNetwork() ? Visibility.Visible : Visibility.Collapsed;
+        }
+        if (statusSetAt != DateTime.MinValue && DateTime.UtcNow - statusSetAt > TimeSpan.FromSeconds(6) && status.Text.StartsWith("✔"))
+        {
+            statusSetAt = DateTime.MinValue;
+            status.Text = phoneOnline ? "Ready · Connected" : "Ready to scan";
+        }
 
         core.Outbox.Snapshot(); // drops old entries
         if (shownOut != core.Outbox.Version) DrawOut();
@@ -1230,14 +1639,31 @@ public class MainWindow : Window
         shownVersion = core.Ledger.Version;
         list.Children.Clear();
         timers.Clear();
-        var items = core.Ledger.Snapshot().Take(60).ToList();
+        var items = core.Ledger.Snapshot().Where(it =>
+        {
+            bool kindOk = activeFilter switch
+            {
+                "photo" => it.Kind == "file" && IsImageFile(it.Name),
+                "file" => it.Kind == "file" && !IsImageFile(it.Name),
+                "link" => it.Kind == "link",
+                "text" => it.Kind == "text",
+                _ => true
+            };
+            if (!kindOk) return false;
+            if (string.IsNullOrEmpty(searchQuery)) return true;
+            var hay = (it.Name ?? "") + " " + (it.Text ?? "");
+            return hay.Contains(searchQuery, StringComparison.OrdinalIgnoreCase);
+        }).Take(60).ToList();
         if (items.Count == 0)
-            list.Children.Add(Raised(Text("Nothing yet.\nScan from your phone and send.", 15, Mute, center: true), Card, 26, 40));
+            list.Children.Add(Raised(Text(string.IsNullOrEmpty(searchQuery) && activeFilter == "all"
+                ? "Nothing yet.\nScan from your phone and send."
+                : "No matching items.", 15, Mute, center: true), Card, 26, 40));
         foreach (var item in items)
         {
             var body = new StackPanel();
             var title = item.Name ?? item.Text.Replace('\n', ' ').Replace('\r', ' ');
-            var (badge, tint) = item.Kind switch { "link" => ("LINK", Mint), "text" => ("TEXT", Sun), _ => ("FILE", Peach) };
+            bool isPhoto = item.Kind == "file" && IsImageFile(item.Name);
+            var (badge, tint) = item.Kind switch { "link" => ("LINK", Mint), "text" => ("TEXT", Sun), _ => isPhoto ? ("PHOTO", Sun) : ("FILE", Peach) };
             var top = new DockPanel();
             var del = Pill("✕", Back, Mute, () => core.Ledger.Forget(item.Id));
             del.Margin = new Thickness(6, 0, 0, 0);
@@ -1268,7 +1694,34 @@ public class MainWindow : Window
             if (ticking) row.Children.Add(Pill("Keep file", Sun, Ink, () => core.Ledger.CancelTimer(item.Id)));
             if (row.Children.Count > 0) body.Children.Add(row);
 
-            var card = Raised(body, Card, 22, 14);
+            UIElement cardContent = body;
+            if (isPhoto && item.State is "ok" or "kept" && File.Exists(path))
+            {
+                try
+                {
+                    var bi = new BitmapImage();
+                    bi.BeginInit();
+                    bi.CacheOption = BitmapCacheOption.OnLoad;
+                    bi.DecodePixelWidth = 128;
+                    bi.UriSource = new Uri(path);
+                    bi.EndInit();
+                    bi.Freeze();
+                    var wrap = new DockPanel();
+                    var thumb = new Border
+                    {
+                        Width = 60, Height = 60, CornerRadius = new CornerRadius(12),
+                        Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center,
+                        Background = new ImageBrush(bi) { Stretch = Stretch.UniformToFill }
+                    };
+                    DockPanel.SetDock(thumb, Dock.Left);
+                    wrap.Children.Add(thumb);
+                    wrap.Children.Add(body);
+                    cardContent = wrap;
+                }
+                catch { }
+            }
+
+            var card = Raised(cardContent, Card, 22, 14);
             if (item.Kind == "file" && File.Exists(path)) // drag the card into any folder or app
                 card.MouseMove += (_, e) =>
                 {

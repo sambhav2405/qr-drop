@@ -28,6 +28,7 @@ public sealed class WebHost : IDisposable
     CancellationTokenSource cts;
 
     public event Action<Item> Arrived;
+    public NetLink Net;
     public event Action<string> BrowserPaired;
 
     // ---- who may use this page --------------------------------------------------------------
@@ -248,6 +249,7 @@ public sealed class WebHost : IDisposable
                 if (!HostLooksRight(head)) { WriteJson(stream, 403, new { error = "bad host" }); return; }
                 if (method == "POST" && path == "/api/pair" && !local) { HandlePair(stream, input, head); return; }
                 if (method == "GET" && path == "/api/hello") { WriteJson(stream, 200, new { name = Environment.MachineName, local, paired = local || KeyOk(head) }); return; }
+                if (path == "/p2p" || path.StartsWith("/api/p2p/")) { HandleEngine(stream, input, head, method, path, query, local); return; }
                 if (!local && !(method == "GET" && (path == "/" || path == "/web")) && !KeyOk(head))
                 { WriteJson(stream, 401, new { error = "pair first" }); return; }
                 if (local && method == "GET" && path == "/api/code") { WriteJson(stream, 200, new { code = PairCode(), seconds = CodeSecondsLeft(), lan = LanOpen, browsers = BrowserCount, url = LocalLanUrl(), qrSvg = PairQr(), cert = core.Fingerprint[..16] }); return; }
@@ -350,6 +352,41 @@ public sealed class WebHost : IDisposable
         catch { }
     }
 
+    // the internet link engine (NetLink): this computer only, and only with the key given to that engine
+    void HandleEngine(Stream stream, Stream input, Dictionary<string, string> head, string method, string path, Dictionary<string, string> q, bool local)
+    {
+        if (!local || Net == null) { WriteJson(stream, 403, new { error = "local only" }); return; }
+        if (method == "GET" && path == "/p2p") { WriteReply(stream, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(NetLink.Page())); return; }
+        if (head.GetValueOrDefault("x-engine") != Net.Key) { WriteJson(stream, 403, new { error = "bad key" }); return; }
+        string Q(string k) => q.GetValueOrDefault(k, "");
+        long.TryParse(Q("id"), out var id);
+        switch (path["/api/p2p/".Length..])
+        {
+            case "config": WriteJson(stream, 200, new { fp = core.Fingerprint, relay = core.RelaySecret, role = "host", id = "laptop" }); return;
+            case "outbox": WriteJson(stream, 200, Net.Outbox(Q("peer"))); return;
+            case "read":
+                var data = Net.Read(id, Q("off"), Q("len"));
+                if (data == null) WriteJson(stream, 404, new { error = "gone" }); else WriteReply(stream, 200, "application/octet-stream", data);
+                return;
+            case "delivered": Net.Delivered(id, Q("peer")); break;
+            case "recv-start":
+                long.TryParse(Q("size"), out var size);
+                var t = Net.Start(Q("kind"), Q("name"), size);
+                if (t == null) WriteJson(stream, 400, new { error = "refused" }); else WriteReply(stream, 200, "text/plain", Encoding.ASCII.GetBytes(t));
+                return;
+            case "recv-chunk":
+                if (!Net.Chunk(Q("t"), ReadBody(input, head, 2 << 20))) { WriteJson(stream, 400, new { error = "bad chunk" }); return; }
+                break;
+            case "recv-end": Net.End(Q("t"), Q("ok") == "1"); break;
+            case "status":
+                double.TryParse(Q("f"), System.Globalization.CultureInfo.InvariantCulture, out var f);
+                Net.Report(Q("text"), f);
+                break;
+            default: WriteJson(stream, 404, new { error = "unknown" }); return;
+        }
+        WriteJson(stream, 200, new { ok = true });
+    }
+
     void HandleInfo(Stream stream)
     {
         var qrUrl = core.QrText();
@@ -387,6 +424,13 @@ public sealed class WebHost : IDisposable
 
     void HandleUpdate(Stream stream, bool force)
     {
+        if (Packaged.Is)
+        {
+            var v = typeof(WebHost).Assembly.GetName().Version ?? new Version(2, 0, 0);
+            var mine = $"{v.Major}.{Math.Max(v.Minor, 0)}" + (v.Build > 0 ? $".{v.Build}" : "");
+            WriteJson(stream, 200, new { hasUpdate = false, managedByStore = true, mine });
+            return;
+        }
         if (!force && cachedUpdJson != null && DateTime.UtcNow - lastUpdUtc < TimeSpan.FromMinutes(10))
         {
             WriteReply(stream, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(cachedUpdJson));

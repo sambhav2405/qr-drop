@@ -42,6 +42,16 @@
             android:excludeFromRecents="true" android:noHistory="true" android:taskAffinity="" />
         <service android:name=".SendService" android:exported="false" android:foregroundServiceType="dataSync" />
         <service android:name=".SyncService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <service
+            android:name=".QrDropTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_fg"
+            android:label="QR Drop"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
         <receiver android:name=".DropWidget" android:exported="true" android:label="QR Drop">
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/drop_widget_info" />

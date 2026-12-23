@@ -90,7 +90,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        Updater.check(this, "qr-drop", "QRDrop.apk")
+        if (!BuildConfig.IS_PLAY) Updater.check(this, "qr-drop", "QRDrop.apk")
         Inbox.start(this)
         SyncService.sync(this)
         runCatching { getSystemService(ClipboardManager::class.java).addPrimaryClipChangedListener(clipListener) }
@@ -397,6 +397,23 @@ class MainActivity : ComponentActivity() {
         var draft by rememberSaveable { mutableStateOf("") }
         var showConnectionDialog by remember { mutableStateOf(false) }
 
+        if (NetLink.ask.value && Drop.pending.isNotEmpty() && Drop.laptop != null) {
+            AlertDialog(
+                onDismissRequest = { NetLink.ask.value = false },
+                title = { Text("🌐 Send over the internet?") },
+                text = { Text("Your laptop is not connected by the same Wi-Fi or hotspot, a cable or Bluetooth. QR Drop can send ${Drop.pending.size} item(s) over the internet instead, encrypted, straight to the laptop.\n\nThis uses your internet speed and data. Keep QR Drop open on both devices.") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        NetLink.ask.value = false
+                        val items = Drop.pending.toList()
+                        Drop.pending.clear()
+                        Drop.laptop?.let { NetLink.send(context, it, items) }
+                    }) { Text("OK, send") }
+                },
+                dismissButton = { TextButton(onClick = { NetLink.ask.value = false }) { Text("Not now") } }
+            )
+        }
+
         BackHandler(enabled = tab != 0 || showComposer) {
             if (showComposer) showComposer = false else tab = 0
         }
@@ -621,6 +638,32 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
+                        if (laptop != null && Drop.otherPhones.isNotEmpty()) item {
+                            // Appears automatically ONLY when 2+ phones are connected to the same laptop (zero clutter!)
+                            Row(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Card).padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("To:", fontSize = 12.sp, fontWeight = FontWeight.Black, color = Mute, modifier = Modifier.padding(start = 4.dp))
+                                androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    item {
+                                        val act = Drop.sendTarget.isEmpty()
+                                        Pill("Laptop", if (act) Teal else Peach, if (act) Color.White else Ink) { Drop.sendTarget = "" }
+                                    }
+                                    item {
+                                        val act = Drop.sendTarget == "all"
+                                        Pill("Everyone", if (act) Coral else Peach, if (act) Color.White else Ink) { Drop.sendTarget = "all" }
+                                    }
+                                    items(Drop.otherPhones.size) { i ->
+                                        val (pid, pname) = Drop.otherPhones[i]
+                                        val act = Drop.sendTarget == pid
+                                        Pill(pname, if (act) Teal else Mint, if (act) Color.White else Ink) { Drop.sendTarget = pid }
+                                    }
+                                }
+                            }
+                        }
+
                         item {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -827,7 +870,7 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
-                        item {
+                        if (!BuildConfig.IS_PLAY) item {
                             ToggleCard(
                                 "Auto screenshot / photo sync",
                                 "Automatically upload new screenshots & photos to laptop Received",
@@ -913,7 +956,10 @@ class MainActivity : ComponentActivity() {
                                         Text("QR Drop v$verName", fontWeight = FontWeight.Bold)
                                         Text("Made by Sambhav Jain", fontSize = 12.sp, color = Mute)
                                     }
-                                    Pill("Check update", Peach, Ink) { Updater.check(this@MainActivity, "qr-drop", "QRDrop.apk", byHand = true) }
+                                    Pill(if (BuildConfig.IS_PLAY) "Google Play" else "Check update", Peach, Ink) {
+                                        if (BuildConfig.IS_PLAY) Toast.makeText(this@MainActivity, "Updates are handled by Google Play.", Toast.LENGTH_SHORT).show()
+                                        else Updater.check(this@MainActivity, "qr-drop", "QRDrop.apk", byHand = true)
+                                    }
                                 }
                                 fun open(u: String, action: String = Intent.ACTION_VIEW) =
                                     runCatching { context.startActivity(Intent(action, Uri.parse(u))) }
