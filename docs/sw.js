@@ -1,4 +1,4 @@
-const CACHE = "qrdrop-pwa-v4";
+const CACHE = "qrdrop-pwa-v5";
 const SHELL = [
   "./",
   "./index.html",

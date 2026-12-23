@@ -107,20 +107,20 @@ textarea:focus{border-color:var(--teal)}
     <!-- LEFT: Pair / Create Room / Links -->
     <div class="card">
       <h2 id="pairTitle">Connect &amp; Share Link</h2>
-      <p id="pairSub" class="sub">Scan QR from desktop, paste a link, or start a Web Room for browser-to-browser drop.</p>
+      <p id="pairSub" class="sub">Scan the other device’s QR, or let it scan yours. Works on different networks too.</p>
 
       <div class="row" style="margin-bottom:8px">
-        <button class="btn teal" id="btnScan" style="flex:1;justify-content:center;padding:12px">📷 Scan QR from the computer</button>
+        <button class="btn teal" id="btnScan" style="flex:1;justify-content:center;padding:12px">📷 Scan a QR to connect</button>
         <button class="btn soft sm" id="btnScanPhoto">🖼 From photo</button>
         <input type="file" id="scanFile" accept="image/*" hidden>
       </div>
       <div id="scanBox" style="display:none;margin-bottom:8px">
         <video id="scanVideo" playsinline muted style="width:100%;border-radius:16px;background:#000;max-height:300px;object-fit:cover"></video>
-        <div id="scanMsg" class="sub" style="margin-top:4px">Point the camera at the QR on the computer</div>
+        <div id="scanMsg" class="sub" style="margin-top:4px">Point the camera at the QR</div>
         <button class="btn peach sm" id="btnScanStop">Cancel</button>
       </div>
       <div class="row" style="margin-bottom:8px">
-        <button class="btn coral sm" id="btnNewRoom">✨ Create Web Room</button>
+        <button class="btn coral sm" id="btnNewRoom">▣ Show my QR</button>
         <button class="btn soft sm" id="btnCopyRoomQr" style="display:none">📋 Copy Link</button>
       </div>
 
@@ -331,7 +331,7 @@ textarea:focus{border-color:var(--teal)}
     const relay = p.get("r") || "";
     const name = p.get("n") || "Device";
     if (!/^[0-9a-f]{64}$/.test(fp) || !relay) return null;
-    return { fp, relay, name };
+    return { fp, relay, name, web: p.get("w") === "1" };
   }
 
   function renderQr(url) {
@@ -346,7 +346,9 @@ textarea:focus{border-color:var(--teal)}
     } catch { wrap.style.display = "none"; }
   }
 
-  function applySession(fp, relay, name, role, persist = true) {
+  function applySession(fp, relay, name, role, persist = true, web = false) {
+    closeRtc();
+    state.web = web || role === "host";
     state.fp = fp;
     state.relay = relay;
     state.name = name || "Laptop";
@@ -355,22 +357,24 @@ textarea:focus{border-color:var(--teal)}
     $("connBadge").classList.add("ok");
     $("connText").textContent = role === "host" ? `Web Room: ${state.name}` : `Connected · ${state.name}`;
     $("btnForget").style.display = "inline-flex";
-    const longUrl = `${location.origin}${location.pathname}#f=${fp}&r=${encodeURIComponent(relay)}&n=${encodeURIComponent(state.name)}`;
+    const longUrl = `${location.origin}${location.pathname}#f=${fp}&r=${encodeURIComponent(relay)}&n=${encodeURIComponent(state.name)}${state.web ? "&w=1" : ""}`;
     $("longUrlOut").value = longUrl;
     $("shareLinksArea").style.display = "flex";
     $("btnCopyRoomQr").style.display = "inline-flex";
     renderQr(longUrl);
     if (persist && role === "client") {
-      try { localStorage.setItem("qrdrop_saved_v1", JSON.stringify({ fp, relay, name: state.name })); } catch {}
+      try { localStorage.setItem("qrdrop_saved_v1", JSON.stringify({ fp, relay, name: state.name, web: state.web })); } catch {}
     }
     toast(role === "host" ? "✔ Web Room ready — share QR or Web Link!" : `✔ Linked to ${state.name}`);
     startPolling();
+    if (state.web) openLinks().then(() => role === "client" && startRtc()).catch(e => console.warn("direct link:", e.message));
   }
 
   $("btnForget").onclick = () => {
     try { localStorage.removeItem("qrdrop_saved_v1"); } catch {}
     if (state.pollTimer) clearInterval(state.pollTimer);
-    state.fp = ""; state.relay = ""; state.name = "";
+    closeRtc();
+    state.fp = ""; state.relay = ""; state.name = ""; state.web = false;
     $("connBadge").classList.remove("ok");
     $("connText").textContent = "Not linked yet";
     $("btnForget").style.display = "none";
@@ -395,52 +399,230 @@ textarea:focus{border-color:var(--teal)}
     applySession(fp, relay, "Web Room", "host");
   };
 
-  // ---- scan a QR with the camera (needs https and a browser that has BarcodeDetector, e.g. Chrome/Edge on Android) ----
-  let scanStream = null, scanTimer = null;
-  const hasDetector = "BarcodeDetector" in window;
+  // ---- scan a QR: the browser's own detector when it has one, otherwise the jsQR library (iPhone, Firefox, desktop) ----
+  let scanStream = null, scanTimer = null, jsQrLoading = null;
+  function loadJsQr() {
+    if (window.jsQR) return Promise.resolve();
+    return jsQrLoading || (jsQrLoading = new Promise((ok, no) => {
+      const el = document.createElement("script");
+      el.src = "https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js";
+      el.integrity = "sha384-b5Ya4Bq3qCyz39m2ISh+4DxjAIljdeFwK/BsXLuj9gugaNwAcj/ia15fxNZL9Nlx"; el.crossOrigin = "anonymous";
+      el.onload = ok; el.onerror = () => { jsQrLoading = null; el.remove(); no(new Error("no decoder")); };
+      document.head.appendChild(el);
+    }));
+  }
+  async function makeDecoder() {
+    if ("BarcodeDetector" in window) {
+      try {
+        const det = new BarcodeDetector({ formats: ["qr_code"] });
+        if ((await BarcodeDetector.getSupportedFormats()).includes("qr_code"))
+          return async src => (await det.detect(src))[0]?.rawValue;
+      } catch {}
+    }
+    await loadJsQr();
+    const c = document.createElement("canvas"), g = c.getContext("2d", { willReadFrequently: true });
+    return async src => {
+      const w = src.videoWidth || src.width, h = src.videoHeight || src.height;
+      if (!w || !h) return;
+      const k = Math.min(1, 1000 / Math.max(w, h));
+      c.width = Math.round(w * k); c.height = Math.round(h * k);
+      g.drawImage(src, 0, 0, c.width, c.height);
+      return jsQR(g.getImageData(0, 0, c.width, c.height).data, c.width, c.height)?.data;
+    };
+  }
   function stopScan() {
-    clearInterval(scanTimer); scanTimer = null;
+    clearTimeout(scanTimer); scanTimer = null;
     if (scanStream) scanStream.getTracks().forEach(t => t.stop());
     scanStream = null; $("scanBox").style.display = "none";
   }
   function gotText(txt) {
     const parsed = parseParams(txt);
     if (!parsed) { toast("That QR is not a QR Drop code", true); return false; }
-    $("linkInput").value = txt; applySession(parsed.fp, parsed.relay, parsed.name, "client"); return true;
+    $("linkInput").value = txt; applySession(parsed.fp, parsed.relay, parsed.name, "client", true, parsed.web); return true;
   }
   $("btnScan").onclick = async () => {
-    if (!hasDetector || !navigator.mediaDevices) {
-      toast("This browser cannot scan here. Open your phone Camera app and scan the QR, or paste the link below.", true); return;
-    }
+    if (!navigator.mediaDevices?.getUserMedia) { toast("No camera access here. Use “From photo” or paste the link.", true); return; }
+    stopScan();
     try {
-      const det = new BarcodeDetector({ formats: ["qr_code"] });
+      const read = await makeDecoder();
       scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
-      const v = $("scanVideo"); v.srcObject = scanStream; await v.play();
-      $("scanBox").style.display = "block"; $("scanMsg").textContent = "Point the camera at the QR on the computer";
-      scanTimer = setInterval(async () => {
-        try { const r = await det.detect(v); if (r.length && gotText(r[0].rawValue)) stopScan(); } catch {}
-      }, 400);
+      const v = $("scanVideo"); v.srcObject = scanStream; $("scanBox").style.display = "block"; await v.play();
+      const mine = scanStream;
+      const tick = async () => {
+        if (scanStream !== mine) return;
+        try { const t = await read(v); if (t && scanStream === mine && gotText(t)) { stopScan(); return; } } catch {}
+        if (scanStream === mine) scanTimer = setTimeout(tick, 300);
+      };
+      tick();
     } catch (e) {
       stopScan();
-      toast(e && e.name === "NotAllowedError" ? "Camera is blocked. Allow it in the browser, or paste the link." : "Could not open the camera. Paste the link instead.", true);
+      toast(e && e.name === "NotAllowedError" ? "Camera is blocked. Allow it in the browser, or paste the link." : "Could not start scanning. Use “From photo” or paste the link.", true);
     }
   };
   $("btnScanStop").onclick = stopScan;
   $("btnScanPhoto").onclick = () => $("scanFile").click();
   $("scanFile").onchange = async e => {
     const file = e.target.files[0]; e.target.value = ""; if (!file) return;
-    if (!hasDetector) { toast("This browser cannot read QR pictures. Paste the link instead.", true); return; }
     try {
-      const bmp = await createImageBitmap(file);
-      const r = await new BarcodeDetector({ formats: ["qr_code"] }).detect(bmp);
-      if (!r.length) toast("No QR found in that picture", true); else gotText(r[0].rawValue);
+      const read = await makeDecoder();
+      const t = await read(await createImageBitmap(file));
+      if (!t) toast("No QR found in that picture", true); else gotText(t);
     } catch { toast("Could not read that picture", true); }
   };
+
+  // ---- direct link between two web pages (WebRTC): works across networks, any size, nothing stored on a server ----
+  // The handshake travels through the same end-to-end encrypted relay. If a direct path is impossible
+  // (some mobile networks), sending simply stays on the relay.
+  let pc = null, dc = null, sendChain = Promise.resolve(), incoming = null;
+  const RTC = { iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] }] };
+  function badge(direct) {
+    if (!state.fp) return;
+    const who = state.role === "host" ? `Web Room: ${state.name}` : `Connected · ${state.name}`;
+    $("connText").textContent = direct ? `${who} · ⚡ Direct` : who;
+  }
+  function closeRtc() { closeLinks(); closePeer(); }
+  function closePeer() {
+    const old = pc; pc = null; dc = null; incoming = null;
+    if (old) old.close();
+  }
+  function wire(ch) {
+    ch.binaryType = "arraybuffer";
+    ch.onopen = () => { dc = ch; badge(true); toast("⚡ Direct connection — any file size"); };
+    ch.onclose = () => { if (dc === ch) { dc = null; incoming = null; badge(false); } };
+    ch.onmessage = e => {
+      if (typeof e.data === "string") {
+        let h; try { h = JSON.parse(e.data); } catch { return; }
+        incoming = { kind: h.kind === "text" ? "text" : "file", name: String(h.name || "file"), size: +h.size || 0, parts: [], got: 0 };
+      } else if (incoming) {
+        incoming.parts.push(e.data); incoming.got += e.data.byteLength;
+        if (incoming.kind === "file" && incoming.size) $("connText").textContent = `Receiving ${Math.floor(incoming.got / incoming.size * 100)}%`;
+      }
+      if (incoming && incoming.got >= incoming.size) {
+        const done = incoming; incoming = null; badge(true);
+        const blob = new Blob(done.parts);
+        if (done.kind === "text") blob.text().then(t => pushItem("text", t, new Uint8Array(0)));
+        else pushItem("file", done.name, blob);
+      }
+    };
+  }
+  function gathered(p) {
+    return new Promise(done => {
+      if (p.iceGatheringState === "complete") return done();
+      const t = setTimeout(done, 3000);
+      p.addEventListener("icegatheringstatechange", () => { if (p.iceGatheringState === "complete") { clearTimeout(t); done(); } });
+    });
+  }
+  // ---- web-to-web messenger: two public MQTT brokers (either one is enough). They only ever see encrypted bytes. ----
+  const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt"];
+  let links = [], linksFor = "";
+  const enc = t => new TextEncoder().encode(t);
+  const mqStr = t => { const b = enc(t); return [b.length >> 8, b.length & 255, ...b]; };
+  function mqPacket(type, body) {
+    const len = []; let n = body.length;
+    do { let d = n % 128; n = Math.floor(n / 128); len.push(n ? d | 128 : d); } while (n);
+    const out = new Uint8Array(1 + len.length + body.length);
+    out.set([type, ...len]); out.set(body, 1 + len.length); return out;
+  }
+  function mqOpen(url, topic, onData) {
+    const link = { ws: null, ready: null, closed: false, ping: null };
+    const start = () => {
+      link.ready = new Promise(ok => {
+        let buf = new Uint8Array(0);
+        const ws = link.ws = new WebSocket(url, "mqtt"); ws.binaryType = "arraybuffer";
+        ws.onopen = () => ws.send(mqPacket(0x10, [...mqStr("MQTT"), 4, 2, 0, 60, ...mqStr("qd" + randHex(16))]));
+        ws.onmessage = e => {
+          const add = new Uint8Array(e.data), all = new Uint8Array(buf.length + add.length);
+          all.set(buf); all.set(add, buf.length); buf = all;
+          for (;;) {
+            let n = 0, mul = 1, i = 1;
+            for (;;) { if (i >= buf.length) return; n += (buf[i] & 127) * mul; mul *= 128; if (!(buf[i++] & 128)) break; }
+            if (buf.length < i + n) return;
+            const type = buf[0] >> 4, body = buf.slice(i, i + n); buf = buf.slice(i + n);
+            if (type === 2) ws.send(mqPacket(0x82, [0, 1, ...mqStr(topic), 0]));
+            else if (type === 9) { link.ping = setInterval(() => ws.readyState === 1 && ws.send(new Uint8Array([0xC0, 0])), 30000); ok(true); }
+            else if (type === 3) onData(body.slice(2 + (body[0] << 8 | body[1])));
+          }
+        };
+        ws.onclose = () => { clearInterval(link.ping); ok(false); if (!link.closed) setTimeout(start, 3000); };
+      });
+    };
+    start();
+    return link;
+  }
+  function closeLinks() { links.forEach(l => { l.closed = true; l.ws && l.ws.close(); }); links = []; linksFor = ""; }
+  async function openLinks() {
+    const { up, down } = await derive(state.fp, state.relay);
+    const mine = "qrdrop/" + (state.role === "host" ? up : down);
+    if (linksFor !== mine) {
+      closeLinks(); linksFor = mine;
+      links = BROKERS.map(u => mqOpen(u, mine, frame => onFrame(frame).catch(e => console.warn("message:", e.message))));
+    }
+    await new Promise(done => { let left = links.length; setTimeout(done, 6000); links.forEach(l => l.ready.then(ok => { if (ok || !--left) done(); })); });
+  }
+  async function publishWeb(kind, name, bytes) {
+    await openLinks();
+    const { up, down, key } = await derive(state.fp, state.relay);
+    const frame = await encryptFrame(key, kind, name, bytes);
+    const topic = "qrdrop/" + (state.role === "host" ? down : up);
+    let sent = 0;
+    for (const l of links) if (l.ws && l.ws.readyState === 1) { l.ws.send(mqPacket(0x30, [...mqStr(topic), ...frame])); sent++; }
+    if (!sent) throw new Error("No internet relay reachable");
+  }
+  const signal = msg => publishWeb("rtc", "", enc(JSON.stringify({ ...msg, at: Date.now() })));
+  // one decrypted message, whichever road it came by (the same one may arrive twice)
+  async function onFrame(frame) {
+    const { key } = await derive(state.fp, state.relay);
+    const dec = await decryptFrame(key, frame);
+    if (!dec || (dec.id && state.seen.has(dec.id))) return;
+    if (dec.id) state.seen.add(dec.id);
+    if (dec.kind === "rtc") await onSignal(JSON.parse(new TextDecoder().decode(dec.payload)));
+    else if (dec.kind === "text") pushItem("text", new TextDecoder().decode(dec.payload), dec.payload);
+    else pushItem("file", dec.name, dec.payload);
+  }
+
+  async function startRtc() {
+    if (!window.RTCPeerConnection) return;
+    closePeer();
+    const p = pc = new RTCPeerConnection(RTC);
+    wire(p.createDataChannel("drop"));
+    await p.setLocalDescription(await p.createOffer());
+    await gathered(p);
+    if (pc === p) await signal({ type: "offer", sdp: p.localDescription.sdp });
+  }
+  async function onSignal(m) {
+    if (!window.RTCPeerConnection || Math.abs(Date.now() - m.at) > 120000) return; // old messages kept by the relay
+    if (m.type === "offer" && state.role === "host") {
+      closePeer();
+      const p = pc = new RTCPeerConnection(RTC);
+      p.ondatachannel = e => wire(e.channel);
+      await p.setRemoteDescription({ type: "offer", sdp: m.sdp });
+      await p.setLocalDescription(await p.createAnswer());
+      await gathered(p);
+      if (pc === p) await signal({ type: "answer", sdp: p.localDescription.sdp });
+    } else if (m.type === "answer" && state.role === "client" && pc && pc.signalingState === "have-local-offer") {
+      await pc.setRemoteDescription({ type: "answer", sdp: m.sdp });
+    }
+  }
+  function sendDirect(ch, kind, name, blob) {
+    const job = sendChain.then(async () => {
+      ch.send(JSON.stringify({ kind, name, size: blob.size }));
+      const STEP = 64 * 1024;
+      for (let at = 0; at < blob.size; at += STEP) {
+        while (ch.bufferedAmount > 4 * 1024 * 1024) {
+          if (ch.readyState !== "open") throw new Error("Direct connection lost");
+          await new Promise(r => setTimeout(r, 30));
+        }
+        ch.send(await blob.slice(at, at + STEP).arrayBuffer());
+      }
+    });
+    sendChain = job.catch(() => {});
+    return job;
+  }
 
   $("btnJoinLink").onclick = () => {
     const parsed = parseParams($("linkInput").value);
     if (!parsed) { toast("Invalid QR Drop link (missing relay key)", true); return; }
-    applySession(parsed.fp, parsed.relay, parsed.name, "client");
+    applySession(parsed.fp, parsed.relay, parsed.name, "client", true, parsed.web);
   };
 
   $("btnCopyLong").onclick = async () => { await navigator.clipboard.writeText($("longUrlOut").value); toast("✔ Link copied"); };
@@ -475,7 +657,16 @@ textarea:focus{border-color:var(--teal)}
   $("dlModal").onclick = e => { if (e.target === $("dlModal")) $("dlModal").classList.remove("open"); };
   $("dlPwaBtn").onclick = () => { $("dlModal").classList.remove("open"); $("btnInstallPwa").click(); };
 
-  async function sendPayload(kind, name, bytes) {
+  async function sendPayload(kind, name, data) {
+    if (dc && dc.readyState === "open") {
+      toast(`Sending ${kind === "text" ? "text" : name}…`);
+      await sendDirect(dc, kind, name, new Blob([data]));
+      toast(`✔ ${kind === "text" ? "Text sent" : name + " sent"} directly`); return;
+    }
+    const size = data.size ?? data.length;
+    if (!IS_LOCAL_HOST && size > MAX_RELAY) { toast("Over 12 MB needs a direct link (both sides on this web page) or the app on the same Wi-Fi", true); return; }
+    if (state.web && size > 200 * 1024) { toast("Waiting for the direct link… big files need it. Try again in a few seconds, or join the same Wi-Fi.", true); if (state.role === "client") startRtc().catch(() => {}); return; }
+    const bytes = data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : data;
     if (IS_LOCAL_HOST) {
       try {
         const ep = kind === "text" ? "/api/text" : `/api/upload?name=${encodeURIComponent(name)}`;
@@ -487,10 +678,12 @@ textarea:focus{border-color:var(--teal)}
     if (bytes.length > MAX_RELAY) { toast(`Over 12 MB — open local Wi-Fi link on desktop for big files`, true); return; }
 
     toast(`Encrypting & sending ${kind === "text" ? "text" : name}…`);
+    if (state.web) { await publishWeb(kind, name, bytes); toast(`✔ ${kind === "text" ? "Sent text/link" : name + " sent"} (encrypted) — keep the other page open`); return; }
     const { up, down, key } = await derive(state.fp, state.relay);
     const sendTopic = state.role === "host" ? down : up;
     const frame = await encryptFrame(key, kind, name, bytes);
-    const res = await fetch(`${RELAY_BASE}/${sendTopic}?filename=d.bin`, { method: "PUT", body: frame });
+    const res = await fetch(`${RELAY_BASE}/${sendTopic}?filename=d.bin`, { method: "PUT", body: frame })
+      .catch(() => { throw new Error("The internet relay refused this upload. Use the same Wi-Fi link or the QR Drop app."); });
     if (!res.ok) throw new Error(`Relay failed (${res.status})`);
     toast(`✔ ${kind === "text" ? "Sent text/link" : name + " sent"} (E2EE)`);
   }
@@ -507,8 +700,7 @@ textarea:focus{border-color:var(--teal)}
   async function handleFiles(fileList) {
     for (const file of fileList) {
       try {
-        const buf = new Uint8Array(await file.arrayBuffer());
-        await sendPayload("file", file.name, buf);
+        await sendPayload("file", file.name, file);
       } catch (e) { toast(e.message, true); }
     }
   }
@@ -539,7 +731,7 @@ textarea:focus{border-color:var(--teal)}
 
     const meta = document.createElement("div");
     meta.className = "itemmeta";
-    meta.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + (kind === "file" ? ` · ${(payload.length / 1024).toFixed(1)} KB` : "");
+    meta.textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + (kind === "file" ? ` · ${((payload.size ?? payload.length) / 1024).toFixed(1)} KB` : "");
 
     const actions = document.createElement("div");
     actions.className = "row";
@@ -574,7 +766,7 @@ textarea:focus{border-color:var(--teal)}
         }
       } catch {}
     }
-    if (!state.fp || !state.relay) return;
+    if (!state.fp || !state.relay || state.web) return;
     try {
       const { up, down, key } = await derive(state.fp, state.relay);
       const recvTopic = state.role === "host" ? up : down;
@@ -589,15 +781,7 @@ textarea:focus{border-color:var(--teal)}
         const binRes = await fetch(obj.attachment.url);
         if (!binRes.ok) continue;
         const frame = new Uint8Array(await binRes.arrayBuffer());
-        const dec = await decryptFrame(key, frame);
-        if (!dec || (dec.id && state.seen.has(dec.id))) continue;
-        if (dec.id) state.seen.add(dec.id);
-        if (dec.kind === "text") {
-          const msg = new TextDecoder().decode(dec.payload);
-          pushItem("text", msg, dec.payload);
-        } else {
-          pushItem("file", dec.name, dec.payload);
-        }
+        await onFrame(frame);
       }
     } catch {}
   }
@@ -662,14 +846,15 @@ textarea:focus{border-color:var(--teal)}
   // Auto-connect if launched via QR / Share URL, or restore last saved laptop in PWA
   const initial = parseParams(location.hash || location.search);
   if (initial) {
-    applySession(initial.fp, initial.relay, initial.name, "client");
+    applySession(initial.fp, initial.relay, initial.name, "client", true, initial.web);
   } else if (IS_LOCAL_HOST) {
     pollOnce();
   } else {
     try {
       const saved = JSON.parse(localStorage.getItem("qrdrop_saved_v1") || "null");
-      if (saved && saved.fp && saved.relay) applySession(saved.fp, saved.relay, saved.name, "client", false);
+      if (saved && saved.fp && saved.relay) applySession(saved.fp, saved.relay, saved.name, "client", false, !!saved.web);
     } catch {}
+    if (!state.fp) $("btnNewRoom").click();
   }
 
   // Handle Web Share Target (when shared to installed QR Drop PWA)
