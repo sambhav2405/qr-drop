@@ -43,10 +43,10 @@ public sealed class RelayBridge : IDisposable
         {
             while (!token.IsCancellationRequested)
             {
-                try { await PollOnceAsync(token); }
+                try { await ListenAsync(token); }
                 catch (OperationCanceledException) { break; }
                 catch { }
-                int waitMs = isWindowVisible() ? 8000 : 25000;
+                int waitMs = 5000; // the open connection ended: open it again
                 try { await Task.Delay(waitMs, token); }
                 catch (OperationCanceledException) { break; }
             }
@@ -108,16 +108,21 @@ public sealed class RelayBridge : IDisposable
         return (kind, name, ttl, id, payload);
     }
 
-    async Task PollOnceAsync(CancellationToken ct)
+    async Task ListenAsync(CancellationToken ct)
     {
         if (string.IsNullOrEmpty(core.Fingerprint) || string.IsNullOrEmpty(core.RelaySecret)) return;
         var (up, _, key) = Derive(core.Fingerprint, core.RelaySecret);
-        var url = $"{BaseUrl}/{up}/json?poll=1&since={Uri.EscapeDataString(lastId)}";
-        using var res = await http.GetAsync(url, ct);
+        var url = $"{BaseUrl}/{up}/json?since={Uri.EscapeDataString(lastId)}";
+        using var open = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        using var res = await open.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
         if (!res.IsSuccessStatusCode) return;
-        var lines = (await res.Content.ReadAsStringAsync(ct)).Split('\n', StringSplitOptions.RemoveEmptyEntries);
-        foreach (var line in lines)
+        using var reader = new StreamReader(await res.Content.ReadAsStreamAsync(ct));
+        while (!ct.IsCancellationRequested)
         {
+            // the server says "keepalive" about every 45 s; silence for much longer means the connection is dead
+            var line = await reader.ReadLineAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(100), ct);
+            if (line == null) return;
+            if (line.Length == 0) continue;
             using var doc = JsonDocument.Parse(line);
             var root = doc.RootElement;
             var id = root.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;

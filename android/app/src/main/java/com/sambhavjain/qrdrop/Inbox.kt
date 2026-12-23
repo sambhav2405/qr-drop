@@ -128,7 +128,7 @@ object Inbox {
                     misses++
                     // wait there too, so the laptop can send over the internet after its owner said OK
                     if (inFg && misses >= 2) NetLink.start(context, l)
-                    if (Drop.cloudRelayState.value && l.relay.isNotEmpty()) {
+                    if (l.relay.isNotEmpty()) {
                         relayUsed = true
                         pollRelay(context, l)
                         main.post { if (Drop.laptop == l) Drop.setLink(Link.RELAY, note = "via internet") }

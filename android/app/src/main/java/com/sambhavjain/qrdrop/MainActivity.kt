@@ -397,14 +397,20 @@ class MainActivity : ComponentActivity() {
         var draft by rememberSaveable { mutableStateOf("") }
         var showConnectionDialog by remember { mutableStateOf(false) }
 
+        var alwaysNet by remember { mutableStateOf(false) }
         if (NetLink.ask.value && Drop.pending.isNotEmpty() && Drop.laptop != null) {
             AlertDialog(
                 onDismissRequest = { NetLink.ask.value = false },
                 title = { Text("🌐 Send over the internet?") },
-                text = { Text("Your laptop is not connected by the same Wi-Fi or hotspot, a cable or Bluetooth. QR Drop can send ${Drop.pending.size} item(s) over the internet instead, encrypted, straight to the laptop.\n\nThis uses your internet speed and data. Keep QR Drop open on both devices.") },
+                text = { Column { Text("Your laptop is not connected by the same Wi-Fi or hotspot, a cable or Bluetooth. QR Drop can send ${Drop.pending.size} item(s) over the internet instead, encrypted, straight to the laptop.\n\nThis uses your internet speed and data. Keep QR Drop running on both devices.")
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { alwaysNet = !alwaysNet }) {
+                        Checkbox(checked = alwaysNet, onCheckedChange = { alwaysNet = it })
+                        Text("Don't ask again in this session")
+                    } } },
                 confirmButton = {
                     TextButton(onClick = {
                         NetLink.ask.value = false
+                        if (alwaysNet) NetLink.always = Drop.laptop?.fingerprint ?: ""
                         val items = Drop.pending.toList()
                         Drop.pending.clear()
                         Drop.laptop?.let { NetLink.send(context, it, items) }

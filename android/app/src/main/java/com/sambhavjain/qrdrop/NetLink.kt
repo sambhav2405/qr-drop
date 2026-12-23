@@ -1,6 +1,13 @@
 package com.sambhavjain.qrdrop
 
 import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.IBinder
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
@@ -29,8 +36,13 @@ object NetLink {
     val ask = mutableStateOf(false)
 
     private val main = Handler(Looper.getMainLooper())
+    /** set by the tick box: this laptop's fingerprint, so this session is not asked again */
+    @Volatile var always = ""
+    @Volatile private var noDirect = false // the last try found no direct road: go to the relay sooner
+    @Volatile private var relaying = false
     private var web: WebView? = null
     private var laptop: Laptop? = null
+    @Volatile private var linked = false // true while the direct channel is open
     private lateinit var app: Context
 
     private class Job(val id: Long, val out: Out, val size: Long) { var stream: InputStream? = null; var at = 0L }
@@ -40,7 +52,16 @@ object NetLink {
     private class Incoming(val name: String, val kind: String, val uri: Uri?, val stream: OutputStream?) { val text = java.io.ByteArrayOutputStream() }
     private val incoming = ConcurrentHashMap<String, Incoming>()
 
-    val busy get() = jobs.isNotEmpty() || incoming.isNotEmpty()
+    val busy get() = jobs.isNotEmpty() || incoming.isNotEmpty() || relaying
+
+    /** The laptop is out of local reach: send what is waiting, asking first unless the person already said "always". */
+    fun offline(context: Context, l: Laptop) {
+        if (Drop.pending.isEmpty()) return
+        if (always != l.fingerprint) { ask.value = true; return }
+        val items = Drop.pending.toList()
+        Drop.pending.clear()
+        send(context, l, items)
+    }
 
     /** Starts listening for this laptop. Uses almost no data until something is actually transferred. */
     @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
@@ -56,6 +77,7 @@ object NetLink {
                 settings.javaScriptEnabled = true
                 addJavascriptInterface(Bridge(), "Android")
                 // the page is our own bundled file; the https base gives it the browser's encryption functions
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                 loadDataWithBaseURL("https://qrdrop.invalid/p2p", page, "text/html", "utf-8", null)
                 resumeTimers()
             }
@@ -67,6 +89,7 @@ object NetLink {
 
     private fun close() {
         web?.destroy()
+        linked = false
         web = null
         laptop = null
         jobs.values.forEach { runCatching { it.stream?.close() } }
@@ -87,6 +110,32 @@ object NetLink {
         }
         Drop.status = "🌐 Connecting to the laptop over the internet… keep QR Drop open"
         start(context, l)
+        // a foreground service keeps the transfer going when the app is closed
+        runCatching { app.startForegroundService(Intent(app, NetService::class.java)) }
+        main.postDelayed({ viaRelay(l) }, if (noDirect) 3_000 else 10_000)
+    }
+
+    /** Some mobile networks never allow a direct link. Small items then go through the encrypted relay instead. */
+    private fun viaRelay(l: Laptop) {
+        if (linked || jobs.isEmpty()) return
+        noDirect = true
+        relaying = true
+        val waiting = jobs.values.sortedBy { it.id }.filter { jobs.remove(it.id) != null }
+        Drop.status = "🌐 No direct road on this network, sending through the encrypted relay…"
+        Thread {
+            var sent = 0
+            val left = mutableListOf<Out>()
+            for (j in waiting) {
+                if (j.size > Relay.MAX_BYTES || runCatching { Relay.send(app, l, j.out.copy(size = j.size)) }.isFailure) left.add(j.out) else sent++
+            }
+            main.post {
+                relaying = false
+                Drop.sending = ""
+                Drop.pending.addAll(left)
+                Drop.status = if (left.isEmpty()) "✔ Sent $sent over the internet (encrypted relay)"
+                else "Your mobile network blocks a direct link. ${left.size} item(s) not sent: files over 12 MB need the same Wi-Fi / hotspot or a USB cable."
+            }
+        }.start()
     }
 
     private class Bridge {
@@ -170,13 +219,34 @@ object NetLink {
         @JavascriptInterface fun status(text: String, f: Double) {
             main.post {
                 when {
-                    f == -2.0 -> Drop.setLink(Link.RELAY, note = "via internet")
-                    f == -3.0 -> { Drop.sending = "" }
+                    f == -2.0 -> { linked = true; noDirect = false; Drop.setLink(Link.RELAY, note = "via internet") }
+                    f == -3.0 -> { linked = false; Drop.sending = "" }
                     f < 0 -> { Drop.sending = ""; Drop.status = "🌐 $text" }
                     f < 1 -> { Drop.sending = "🌐 $text"; Drop.fraction = f.toFloat() }
                     else -> Drop.sending = ""
                 }
             }
         }
+    }
+}
+
+/** Only there so Android does not end the process while an internet transfer is running. */
+class NetService : Service() {
+    private val main = Handler(Looper.getMainLooper())
+    private val check = object : Runnable {
+        override fun run() { if (NetLink.busy) main.postDelayed(this, 3000) else stopSelf() }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel("send", "Sending", NotificationManager.IMPORTANCE_LOW))
+        val note = Notification.Builder(this, "send").setSmallIcon(R.drawable.ic_note).setContentTitle("QR Drop")
+            .setContentText("Sending over the internet…").build()
+        startForeground(3, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        main.removeCallbacks(check)
+        main.postDelayed(check, 3000)
+        return START_NOT_STICKY
     }
 }

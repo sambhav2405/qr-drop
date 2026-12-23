@@ -840,7 +840,8 @@ class SendService : Service() {
                 if (l.relay.isNotEmpty()) {
                     // no local road: ask before using internet data (the dialog is in MainActivity)
                     error = "Laptop is not on this network. Open QR Drop to send over the internet."
-                    main.post { NetLink.ask.value = true }
+                    val app = applicationContext
+                    main.postDelayed({ NetLink.offline(app, l) }, 500)
                 } else {
                     error = "Not sent: ${out.label}. Use the same Wi-Fi / hotspot / USB cable, or tap “Other ways” for Bluetooth / Nearby. (${e.message ?: e.javaClass.simpleName})"
                 }

@@ -1171,26 +1171,52 @@ public class MainWindow : Window
         if (was != now && IsVisible) { qrData = null; DrawQr(); }
     }
 
-    bool askingNet;
+    bool askingNet, netAlways, noDirect;
     /// The phone is not on this network, cable or Bluetooth: say so and send over the internet only after OK.
     void OfferInternet()
     {
         if (!cloudRelayEnabled || askingNet || !net.Available) return;
         if (DateTime.UtcNow - core.PhoneSeen < TimeSpan.FromSeconds(15)) return;
+        if (netAlways) { SendOverInternet(); return; }
         askingNet = true;
         var w = new Window { Title = "QR Drop", Width = 400, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize,
             WindowStartupLocation = WindowStartupLocation.CenterScreen, Topmost = true, Background = Card };
         var box = new StackPanel { Margin = new Thickness(22) };
         box.Children.Add(new TextBlock { Text = "🌐 Send over the internet?", FontSize = 18, FontWeight = FontWeights.Bold, Foreground = Ink });
         box.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = Ink, Margin = new Thickness(0, 10, 0, 16),
-            Text = "Your phone is not connected by the same Wi-Fi or hotspot, a cable or Bluetooth. QR Drop can send this over the internet instead, encrypted, straight to the phone.\n\nThis uses internet speed and data on both devices. Keep QR Drop open on the phone." });
+            Text = "Your phone is not connected by the same Wi-Fi or hotspot, a cable or Bluetooth. QR Drop can send this over the internet instead, encrypted, straight to the phone.\n\nThis uses internet speed and data on both devices. Keep QR Drop running on the phone." });
+        var always = new CheckBox { Content = "Don't ask again in this session", Foreground = Ink, Margin = new Thickness(0, 0, 0, 14) };
+        box.Children.Add(always);
         var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
         row.Children.Add(Pill("Not now", Peach, Ink, () => w.Close()));
-        row.Children.Add(Pill("OK, send", Teal, Brushes.White, () => { core.Outbox.AllowNet(); SetStatus("🌐 Sending over the internet when the phone answers…"); w.Close(); }));
+        row.Children.Add(Pill("OK, send", Teal, Brushes.White, () => { netAlways = always.IsChecked == true; SendOverInternet(); w.Close(); }));
         box.Children.Add(row);
         w.Content = box;
         w.Closed += (_, _) => askingNet = false;
         w.Show();
+    }
+
+    void SendOverInternet()
+    {
+        core.Outbox.AllowNet();
+        SetStatus("🌐 Sending over the internet…");
+        RelayIfNoDirectLink();
+    }
+
+    /// Some mobile networks never allow a direct link: after a while, small items go through the encrypted relay.
+    async void RelayIfNoDirectLink()
+    {
+        var chosen = core.Outbox.Snapshot().Where(i => i.NetOk && i.DeliveredTo.Count == 0).ToList();
+        await System.Threading.Tasks.Task.Delay(TimeSpan.FromSeconds(noDirect ? 3 : 10));
+        int big = 0;
+        foreach (var it in chosen)
+        {
+            if (it.DeliveredTo.Count > 0) continue;
+            bool sent = it.Kind == "text" ? await relay.SendTextAsync(it.Text) : await relay.SendFileAsync(it.FilePath, it.Name);
+            noDirect = true;
+            if (sent) core.Outbox.Delivered(it, "relay"); else big++;
+        }
+        if (big > 0) SetStatus($"Phone's network blocks a direct link: {big} item(s) over 12 MB need the same Wi-Fi or a cable");
     }
 
     void ChooseFolder()
