@@ -367,7 +367,7 @@ textarea:focus{border-color:var(--teal)}
     }
     toast(role === "host" ? "✔ Web Room ready — share QR or Web Link!" : `✔ Linked to ${state.name}`);
     startPolling();
-    if (state.web) openLinks().then(() => role === "client" && startRtc()).catch(e => console.warn("direct link:", e.message));
+    if (state.web || role === "client") openLinks().then(() => role === "client" && startRtc()).catch(e => console.warn("direct link:", e.message));
   }
 
   $("btnForget").onclick = () => {
@@ -473,6 +473,7 @@ textarea:focus{border-color:var(--teal)}
   // ---- direct link between two web pages (WebRTC): works across networks, any size, nothing stored on a server ----
   // The handshake travels through the same end-to-end encrypted relay. If a direct path is impossible
   // (some mobile networks), sending simply stays on the relay.
+  const mySid = "web." + randHex(8);
   let pc = null, dc = null, sendChain = Promise.resolve(), incoming = null;
   const RTC = { iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] }] };
   function badge(direct) {
@@ -492,13 +493,15 @@ textarea:focus{border-color:var(--teal)}
     ch.onmessage = e => {
       if (typeof e.data === "string") {
         let h; try { h = JSON.parse(e.data); } catch { return; }
-        incoming = { kind: h.kind === "text" ? "text" : "file", name: String(h.name || "file"), size: +h.size || 0, parts: [], got: 0 };
+        if (h.ack !== undefined) return;
+        incoming = { kind: h.kind === "text" ? "text" : "file", name: String(h.name || "file"), size: +h.size || 0, parts: [], got: 0, id: h.id };
       } else if (incoming) {
         incoming.parts.push(e.data); incoming.got += e.data.byteLength;
         if (incoming.kind === "file" && incoming.size) $("connText").textContent = `Receiving ${Math.floor(incoming.got / incoming.size * 100)}%`;
       }
       if (incoming && incoming.got >= incoming.size) {
         const done = incoming; incoming = null; badge(true);
+        if (done.id !== undefined) ch.send(JSON.stringify({ ack: done.id }));
         const blob = new Blob(done.parts);
         if (done.kind === "text") blob.text().then(t => pushItem("text", t, new Uint8Array(0)));
         else pushItem("file", done.name, blob);
@@ -587,7 +590,7 @@ textarea:focus{border-color:var(--teal)}
     wire(p.createDataChannel("drop"));
     await p.setLocalDescription(await p.createOffer());
     await gathered(p);
-    if (pc === p) await signal({ type: "offer", sdp: p.localDescription.sdp });
+    if (pc === p) await signal({ type: "offer", sid: mySid, sdp: p.localDescription.sdp });
   }
   async function onSignal(m) {
     if (!window.RTCPeerConnection || Math.abs(Date.now() - m.at) > 120000) return; // old messages kept by the relay
@@ -598,8 +601,8 @@ textarea:focus{border-color:var(--teal)}
       await p.setRemoteDescription({ type: "offer", sdp: m.sdp });
       await p.setLocalDescription(await p.createAnswer());
       await gathered(p);
-      if (pc === p) await signal({ type: "answer", sdp: p.localDescription.sdp });
-    } else if (m.type === "answer" && state.role === "client" && pc && pc.signalingState === "have-local-offer") {
+      if (pc === p) await signal({ type: "answer", sid: m.sid, sdp: p.localDescription.sdp });
+    } else if (m.type === "answer" && state.role === "client" && (!m.sid || m.sid === mySid) && pc && pc.signalingState === "have-local-offer") {
       await pc.setRemoteDescription({ type: "answer", sdp: m.sdp });
     }
   }
@@ -664,6 +667,12 @@ textarea:focus{border-color:var(--teal)}
       toast(`✔ ${kind === "text" ? "Text sent" : name + " sent"} directly`); return;
     }
     const size = data.size ?? data.length;
+    if (!IS_LOCAL_HOST && state.fp && state.role === "client") {
+      toast("Connecting directly…");
+      startRtc().catch(() => {});
+      for (let i = 0; i < 20 && !(dc && dc.readyState === "open"); i++) await new Promise(r => setTimeout(r, 500));
+      if (dc && dc.readyState === "open") return sendPayload(kind, name, data);
+    }
     if (!IS_LOCAL_HOST && size > MAX_RELAY) { toast("Over 12 MB needs a direct link (both sides on this web page) or the app on the same Wi-Fi", true); return; }
     if (state.web && size > 200 * 1024) { toast("Waiting for the direct link… big files need it. Try again in a few seconds, or join the same Wi-Fi.", true); if (state.role === "client") startRtc().catch(() => {}); return; }
     const bytes = data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : data;

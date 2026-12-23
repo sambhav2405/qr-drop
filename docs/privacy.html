@@ -16,8 +16,8 @@
 </ul>
 <h2>Optional internet relay</h2>
 <p>With "Encrypted Relay" enabled, small files and text (up to 12 MB) can travel over the internet through the public ntfy.sh service when your devices are on different networks. Everything is end-to-end encrypted (AES-256-GCM) with a key that only your own devices know, so the relay cannot read it. The relay is on by default so devices on different networks work right away, and you can switch it off any time in the app or Settings.</p>
-<h2>Web version</h2>
-<p>Between two browser pages, files go directly from one device to the other (WebRTC). To find each other the pages use public STUN servers (Google, Cloudflare), which see your IP address, and public message brokers (EMQX, HiveMQ), which carry only end-to-end encrypted data. The QR libraries are loaded from jsDelivr.</p>
+<h2>Internet transfer (web page and apps)</h2>
+<p>Between devices on different networks, files go directly from one device to the other (WebRTC), end-to-end encrypted, and the apps ask before using the internet. To find each other they use public STUN servers (Google, Cloudflare), which see your IP address, and public message brokers (EMQX, HiveMQ), which carry only end-to-end encrypted data. The QR libraries are loaded from jsDelivr.</p>
 <h2>Update checks</h2>
 <p>The app may ask GitHub whether a newer version exists. No personal information is sent. The Microsoft Store version is updated by the Store.</p>
 <h2>Permissions</h2>
